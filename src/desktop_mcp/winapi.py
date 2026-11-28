@@ -9,6 +9,7 @@ import threading
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 try:
     shcore = ctypes.WinDLL("shcore", use_last_error=True)
@@ -51,8 +52,19 @@ SWP_SHOWWINDOW = 0x0040
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 
 # Clipboard constants
+CF_DIB = 8
 CF_UNICODETEXT = 13
+CF_HDROP = 15
 GMEM_MOVEABLE = 0x0002
+
+# Window & cursor status constants
+WM_INPUTLANGCHANGEREQUEST = 0x0050
+GA_ROOT = 2
+GW_OWNER = 4
+KLF_ACTIVATE = 0x00000001
+IDC_WAIT_ID = 32514
+IDC_APPSTARTING_ID = 32650
+TH32CS_SNAPPROCESS = 0x00000002
 
 # SendInput constants
 INPUT_MOUSE = 0
@@ -107,6 +119,39 @@ class BITMAPINFOHEADER(ctypes.Structure):
     ]
 
 
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", wintypes.HANDLE),
+        ("ptScreenPos", POINT),
+    ]
+
+
+class DROPFILES(ctypes.Structure):
+    _fields_ = [
+        ("pFiles", wintypes.DWORD),
+        ("pt", POINT),
+        ("fNC", wintypes.BOOL),
+        ("fWide", wintypes.BOOL),
+    ]
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ULONG_PTR),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
 class MOUSEINPUT(ctypes.Structure):
     _fields_ = [
         ("dx", wintypes.LONG),
@@ -158,6 +203,50 @@ user32.SendInput.restype = wintypes.UINT
 
 user32.GetCursorPos.argtypes = (ctypes.POINTER(POINT),)
 user32.GetCursorPos.restype = wintypes.BOOL
+
+user32.GetCursorInfo.argtypes = (ctypes.POINTER(CURSORINFO),)
+user32.GetCursorInfo.restype = wintypes.BOOL
+
+user32.LoadCursorW.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
+user32.LoadCursorW.restype = wintypes.HANDLE
+
+user32.WindowFromPoint.argtypes = (POINT,)
+user32.WindowFromPoint.restype = wintypes.HWND
+
+user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetAncestor.restype = wintypes.HWND
+
+user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetWindow.restype = wintypes.HWND
+
+user32.IsHungAppWindow.argtypes = (wintypes.HWND,)
+user32.IsHungAppWindow.restype = wintypes.BOOL
+
+user32.GetKeyboardLayout.argtypes = (wintypes.DWORD,)
+user32.GetKeyboardLayout.restype = wintypes.HKL
+
+user32.LoadKeyboardLayoutW.argtypes = (wintypes.LPCWSTR, wintypes.UINT)
+user32.LoadKeyboardLayoutW.restype = wintypes.HKL
+
+user32.ActivateKeyboardLayout.argtypes = (wintypes.HKL, wintypes.UINT)
+user32.ActivateKeyboardLayout.restype = wintypes.HKL
+
+user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+user32.PostMessageW.restype = wintypes.BOOL
+
+shell32.DragQueryFileW.argtypes = (wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT)
+shell32.DragQueryFileW.restype = wintypes.UINT
+
+kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+kernel32.Process32FirstW.restype = wintypes.BOOL
+kernel32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+kernel32.Process32NextW.restype = wintypes.BOOL
+kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+kernel32.TerminateProcess.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+kernel32.CloseHandle.restype = wintypes.BOOL
 
 user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(RECT))
 user32.GetWindowRect.restype = wintypes.BOOL
@@ -440,17 +529,16 @@ def get_clipboard_text() -> str:
         user32.CloseClipboard()
 
 
-def set_clipboard_text(text: str) -> None:
-    """Write Unicode text to the Windows clipboard."""
-    encoded = (text + "\0").encode("utf-16-le")
-    hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
+def _write_clipboard_bytes(fmt: int, data: bytes) -> None:
+    """Allocate movable global memory and publish raw bytes to the Windows clipboard."""
+    hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
     if not hmem:
         raise ctypes.WinError(ctypes.get_last_error())
     ptr = kernel32.GlobalLock(hmem)
     if not ptr:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        ctypes.memmove(ptr, encoded, len(encoded))
+        ctypes.memmove(ptr, data, len(data))
     finally:
         kernel32.GlobalUnlock(hmem)
 
@@ -458,7 +546,202 @@ def set_clipboard_text(text: str) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         user32.EmptyClipboard()
-        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+        if not user32.SetClipboardData(fmt, hmem):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         user32.CloseClipboard()
+
+
+def set_clipboard_text(text: str) -> None:
+    """Write Unicode text to the Windows clipboard."""
+    _write_clipboard_bytes(CF_UNICODETEXT, (text + "\0").encode("utf-16-le"))
+
+
+def set_clipboard_dib(dib_bytes: bytes) -> None:
+    """Write a packed DIB (BITMAPINFOHEADER + pixels) image to the Windows clipboard."""
+    _write_clipboard_bytes(CF_DIB, dib_bytes)
+
+
+def set_clipboard_files(paths: list[str]) -> list[str]:
+    """Publish a list of file/folder paths (CF_HDROP) to the Windows clipboard."""
+    from pathlib import Path
+
+    resolved = [str(Path(p).expanduser().resolve()) for p in paths if str(p).strip()]
+    if not resolved:
+        raise ValueError("paths must contain at least one valid path")
+
+    df = DROPFILES()
+    df.pFiles = ctypes.sizeof(DROPFILES)
+    df.pt = POINT(0, 0)
+    df.fNC = 0
+    df.fWide = 1
+
+    payload = ("\0".join(resolved) + "\0\0").encode("utf-16-le")
+    _write_clipboard_bytes(CF_HDROP, bytes(df) + payload)
+    return resolved
+
+
+def get_clipboard_files() -> list[str]:
+    """Read file/folder paths (CF_HDROP) currently stored on the Windows clipboard."""
+    if not user32.OpenClipboard(None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        hdrop = user32.GetClipboardData(CF_HDROP)
+        if not hdrop:
+            return []
+        count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+        paths: list[str] = []
+        for idx in range(count):
+            length = shell32.DragQueryFileW(hdrop, idx, None, 0)
+            if length <= 0:
+                continue
+            buf = ctypes.create_unicode_buffer(length + 1)
+            shell32.DragQueryFileW(hdrop, idx, buf, length + 1)
+            paths.append(buf.value)
+        return paths
+    finally:
+        user32.CloseClipboard()
+
+
+def get_cursor_status() -> dict[str, object]:
+    """Return current cursor coordinates, handle, and whether Windows shows a busy cursor."""
+    ensure_dpi_aware()
+    ci = CURSORINFO()
+    ci.cbSize = ctypes.sizeof(CURSORINFO)
+    if not user32.GetCursorInfo(ctypes.byref(ci)):
+        x, y = get_cursor_pos()
+        return {"x": x, "y": y, "flags": 0, "hcursor": 0, "is_busy": False}
+
+    h_wait = user32.LoadCursorW(None, ctypes.c_void_p(IDC_WAIT_ID))
+    h_busy = user32.LoadCursorW(None, ctypes.c_void_p(IDC_APPSTARTING_ID))
+    cur = int(ci.hCursor or 0)
+    busy_handles = {int(h) for h in (h_wait, h_busy) if h}
+    return {
+        "x": int(ci.ptScreenPos.x),
+        "y": int(ci.ptScreenPos.y),
+        "flags": int(ci.flags),
+        "hcursor": cur,
+        "is_busy": cur in busy_handles,
+    }
+
+
+def is_window_hung(hwnd: int) -> bool:
+    """Return True if Windows considers the window thread unresponsive."""
+    h = wintypes.HWND(hwnd)
+    if not user32.IsWindow(h):
+        raise ValueError(f"Window handle {hwnd} does not exist")
+    return bool(user32.IsHungAppWindow(h))
+
+
+def get_keyboard_layout(hwnd: int | None = None) -> dict[str, object]:
+    """Return the active keyboard layout (LANGID + ISO/human tag) for `hwnd` or foreground window."""
+    ensure_dpi_aware()
+    target = wintypes.HWND(hwnd) if hwnd is not None else user32.GetForegroundWindow()
+    tid = user32.GetWindowThreadProcessId(target, None) if target else 0
+    hkl = int(user32.GetKeyboardLayout(tid) or 0)
+    lang_id = hkl & 0xFFFF
+    names = {0x0409: "en-US", 0x0419: "ru-RU", 0x0809: "en-GB", 0x0407: "de-DE"}
+    return {
+        "hwnd": int(target) if target else 0,
+        "hkl": hex(hkl),
+        "lang_id": f"{lang_id:04X}",
+        "klid": f"{lang_id:08X}",
+        "layout": names.get(lang_id, f"0x{lang_id:04X}"),
+    }
+
+
+_LAYOUT_ALIASES = {
+    "en": "00000409",
+    "en-us": "00000409",
+    "eng": "00000409",
+    "us": "00000409",
+    "ru": "00000419",
+    "ru-ru": "00000419",
+    "rus": "00000419",
+}
+
+
+def set_keyboard_layout(layout: str, hwnd: int | None = None) -> dict[str, object]:
+    """Switch active input language ('en', 'ru', or 8-hex KLID) for `hwnd` or foreground window."""
+    ensure_dpi_aware()
+    klid = _LAYOUT_ALIASES.get(layout.lower().strip(), layout.strip())
+    if len(klid) == 4:
+        klid = "0000" + klid
+    hkl = user32.LoadKeyboardLayoutW(klid, KLF_ACTIVATE)
+    if not hkl:
+        raise ValueError(f"Could not load keyboard layout {layout!r} ({klid})")
+
+    target = wintypes.HWND(hwnd) if hwnd is not None else user32.GetForegroundWindow()
+    if target:
+        user32.PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0, int(hkl))
+    user32.ActivateKeyboardLayout(hkl, 0)
+    return {
+        "requested": layout,
+        "klid": klid.upper(),
+        "hwnd": int(target) if target else 0,
+        "hkl": hex(int(hkl)),
+    }
+
+
+def list_processes(name_contains: str | None = None) -> list[dict[str, object]]:
+    """List running Windows processes via Toolhelp32 snapshot."""
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    needle = name_contains.lower().strip() if name_contains else None
+    items: list[dict[str, object]] = []
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            exe = pe.szExeFile
+            if not needle or needle in exe.lower():
+                items.append(
+                    {
+                        "pid": int(pe.th32ProcessID),
+                        "parent_pid": int(pe.th32ParentProcessID),
+                        "threads": int(pe.cntThreads),
+                        "name": exe,
+                    }
+                )
+            ok = kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        kernel32.CloseHandle(snap)
+    return items
+
+
+def terminate_process(pid: int | None = None, name: str | None = None) -> dict[str, object]:
+    """Terminate a process by PID or executable name (blocking current server PID)."""
+    import os
+
+    current_pid = os.getpid()
+    pids: list[int] = []
+    if pid is not None:
+        pids.append(int(pid))
+    elif name:
+        low = name.lower().strip()
+        for p in list_processes():
+            pname = str(p["name"]).lower()
+            if pname == low or pname == f"{low}.exe":
+                pids.append(int(p["pid"]))
+    else:
+        raise ValueError("Provide either pid or name to terminate_process")
+
+    if not pids:
+        raise LookupError(f"No running process found matching pid={pid!r}, name={name!r}")
+
+    PROCESS_TERMINATE = 0x0001
+    killed: list[int] = []
+    for target_pid in pids:
+        if target_pid == current_pid or target_pid <= 4:
+            continue
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, target_pid)
+        if not handle:
+            continue
+        try:
+            if kernel32.TerminateProcess(handle, 1):
+                killed.append(target_pid)
+        finally:
+            kernel32.CloseHandle(handle)
+    return {"killed_pids": killed, "count": len(killed)}

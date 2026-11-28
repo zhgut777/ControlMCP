@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections import deque
 import ctypes
 from ctypes import wintypes
+import time
 from typing import Any
 
 import uiautomation as auto
 
 from .winapi import (
+    GW_OWNER,
     SW_MAXIMIZE,
     SW_MINIMIZE,
     SW_RESTORE,
@@ -352,6 +354,22 @@ def _serialize_control(ctrl: auto.Control) -> dict[str, Any]:
         except Exception:
             pass
 
+    if ctype in {"CheckBoxControl", "RadioButtonControl", "ButtonControl"}:
+        try:
+            tog = ctrl.GetTogglePattern()
+            if tog is not None:
+                node["is_checked"] = int(tog.ToggleState) == 1
+        except Exception:
+            pass
+
+    if ctype in {"ListItemControl", "TabItemControl", "RadioButtonControl", "TreeItemControl"}:
+        try:
+            sel = ctrl.GetSelectionItemPattern()
+            if sel is not None:
+                node["is_selected"] = bool(sel.IsSelected)
+        except Exception:
+            pass
+
     return node
 
 
@@ -532,41 +550,20 @@ def uia_invoke(
     control_type: str | None = None,
     automation_id: str | None = None,
     index: int = 0,
+    element_index: int | None = None,
+    fallback_click: bool = True,
 ) -> dict[str, Any]:
-    """Trigger an element via UI Automation patterns, falling back to clicking its center."""
+    """Trigger an element via UI Automation patterns (by filter or cached element_index), falling back to click."""
+    if element_index is not None:
+        if hwnd is None:
+            raise ValueError("hwnd is required when invoking by element_index")
+        return uia_invoke_by_index(hwnd=hwnd, element_index=element_index, fallback_click=fallback_click)
     ensure_dpi_aware()
     with auto.UIAutomationInitializerInThread():
         auto.SetGlobalSearchTimeout(1.0)
         ctrl = _locate_control(hwnd, name, control_type, automation_id, index)
         info = _serialize_control(ctrl)
-
-        for pat_name, getter, method in (
-            ("InvokePattern", ctrl.GetInvokePattern, "Invoke"),
-            ("TogglePattern", ctrl.GetTogglePattern, "Toggle"),
-            ("SelectionItemPattern", ctrl.GetSelectionItemPattern, "Select"),
-            ("ExpandCollapsePattern", ctrl.GetExpandCollapsePattern, "Expand"),
-        ):
-            try:
-                pat = getter()
-                if pat is not None:
-                    getattr(pat, method)()
-                    info["invoked_via"] = pat_name
-                    return info
-            except Exception:
-                continue
-
-        center = info.get("center")
-        if center:
-            from .input_ctrl import mouse_click
-
-            mouse_click(x=center["x"], y=center["y"], button="left", clicks=1)
-            info["invoked_via"] = "mouse_click_fallback"
-            return info
-
-        raise RuntimeError(
-            f"Element {info['control_type']} ({info['name']!r}) does not support "
-            "Invoke/Toggle/SelectionItem/ExpandCollapse patterns and has no clickable bounds."
-        )
+        return _invoke_control_native_or_click(ctrl, info, fallback_click=fallback_click)
 
 
 def uia_set_value(
@@ -719,3 +716,237 @@ def set_value_by_index(hwnd: int, element_index: int, value: str) -> dict[str, A
     press_hotkey(["ctrl", "a"])
     typed = type_text(value)
     return {"element_index": element_index, "name": info["name"], **typed}
+
+
+def _find_live_control_for_cached(hwnd: int, info: dict[str, Any], max_depth: int = 8) -> auto.Control:
+    """Locate the live UIA control matching cached metadata from `get_window_state`."""
+    root = _get_root_control(hwnd)
+    target_aid = info.get("automation_id") or ""
+    target_type = info.get("control_type") or ""
+    target_name = info.get("name") or ""
+    target_center = info.get("center") or {}
+    tx, ty = target_center.get("x"), target_center.get("y")
+
+    queue: deque[tuple[auto.Control, int]] = deque([(root, 0)])
+    visited = 0
+    best_ctrl: auto.Control | None = None
+    while queue and visited < 1500:
+        ctrl, depth = queue.popleft()
+        visited += 1
+        if depth > 0:
+            if (ctrl.ControlTypeName or "") == target_type and (ctrl.Name or "") == target_name:
+                if target_aid and (ctrl.AutomationId or "") == target_aid:
+                    return ctrl
+                rect = ctrl.BoundingRectangle
+                cx = (int(rect.left) + int(rect.right)) // 2
+                cy = (int(rect.top) + int(rect.bottom)) // 2
+                if tx is not None and abs(cx - int(tx)) <= 6 and abs(cy - int(ty)) <= 6:
+                    return ctrl
+                if best_ctrl is None:
+                    best_ctrl = ctrl
+        if depth < max_depth:
+            try:
+                for child in ctrl.GetChildren():
+                    queue.append((child, depth + 1))
+            except Exception:
+                continue
+    if best_ctrl is not None:
+        return best_ctrl
+    raise LookupError(f"Live control not found for cached element {target_type} {target_name!r}")
+
+
+def _invoke_control_native_or_click(ctrl: auto.Control, info: dict[str, Any], fallback_click: bool = True) -> dict[str, Any]:
+    for pat_name, getter_name, method in (
+        ("InvokePattern", "GetInvokePattern", "Invoke"),
+        ("TogglePattern", "GetTogglePattern", "Toggle"),
+        ("SelectionItemPattern", "GetSelectionItemPattern", "Select"),
+        ("ExpandCollapsePattern", "GetExpandCollapsePattern", "Expand"),
+    ):
+        try:
+            getter = getattr(ctrl, getter_name, None)
+            pat = getter() if getter is not None else None
+            if pat is not None:
+                getattr(pat, method)()
+                return {**info, "invoked_via": pat_name}
+        except Exception:
+            continue
+
+    center = info.get("center")
+    if fallback_click and center:
+        from .input_ctrl import mouse_click
+
+        mouse_click(x=center["x"], y=center["y"], button="left", clicks=1)
+        return {**info, "invoked_via": "mouse_click_fallback"}
+    raise RuntimeError(f"Element {info['control_type']} ({info['name']!r}) has no supported invoke pattern")
+
+
+def uia_invoke_by_index(
+    hwnd: int,
+    element_index: int,
+    fallback_click: bool = True,
+) -> dict[str, Any]:
+    """Invoke/toggle/select cached element `[element_index]` natively via UIA, falling back to click."""
+    ensure_dpi_aware()
+    info = get_cached_element(hwnd, element_index)
+    with auto.UIAutomationInitializerInThread():
+        auto.SetGlobalSearchTimeout(1.0)
+        ctrl = _find_live_control_for_cached(hwnd, info)
+        out = _invoke_control_native_or_click(ctrl, _serialize_control(ctrl), fallback_click=fallback_click)
+        out["element_index"] = element_index
+        return out
+
+
+def uia_read_control(
+    hwnd: int | None = None,
+    element_index: int | None = None,
+    name: str | None = None,
+    control_type: str | None = None,
+    automation_id: str | None = None,
+    index: int = 0,
+    max_children: int = 40,
+) -> dict[str, Any]:
+    """Read detailed control state (value, toggle, selection, grid rows, immediate children) without clicking."""
+    ensure_dpi_aware()
+    with auto.UIAutomationInitializerInThread():
+        auto.SetGlobalSearchTimeout(1.0)
+        if element_index is not None:
+            if hwnd is None:
+                raise ValueError("hwnd is required when reading by element_index")
+            cached = get_cached_element(hwnd, element_index)
+            ctrl = _find_live_control_for_cached(hwnd, cached)
+        else:
+            ctrl = _locate_control(hwnd, name, control_type, automation_id, index)
+
+        info = _serialize_control(ctrl)
+        try:
+            grid = ctrl.GetGridPattern()
+            if grid is not None:
+                info["grid"] = {"rows": int(grid.RowCount), "columns": int(grid.ColumnCount)}
+        except Exception:
+            pass
+
+        children_summary: list[str] = []
+        try:
+            for ch in list(ctrl.GetChildren())[: max(1, min(int(max_children), 100))]:
+                c_name = (ch.Name or "").strip()
+                c_type = ch.ControlTypeName or ""
+                if c_name or c_type in INTERACTIVE_CONTROL_TYPES:
+                    children_summary.append(f"{c_type} {c_name!r}")
+        except Exception:
+            pass
+        if children_summary:
+            info["children_summary"] = children_summary
+        return info
+
+
+def uia_scroll_control(
+    hwnd: int | None = None,
+    element_index: int | None = None,
+    name: str | None = None,
+    control_type: str | None = None,
+    automation_id: str | None = None,
+    index: int = 0,
+    direction: str = "down",
+    amount: str = "page",
+    count: int = 1,
+    scroll_into_view: bool = False,
+) -> dict[str, Any]:
+    """Scroll a UIA ScrollPattern container or bring an item into view via ScrollItemPattern."""
+    ensure_dpi_aware()
+    with auto.UIAutomationInitializerInThread():
+        auto.SetGlobalSearchTimeout(1.0)
+        if element_index is not None:
+            if hwnd is None:
+                raise ValueError("hwnd is required when scrolling by element_index")
+            ctrl = _find_live_control_for_cached(hwnd, get_cached_element(hwnd, element_index))
+        elif any([name, control_type, automation_id]):
+            ctrl = _locate_control(hwnd, name, control_type, automation_id, index)
+        else:
+            ctrl = _get_root_control(hwnd)
+
+        info = _serialize_control(ctrl)
+        if scroll_into_view:
+            item_pat = ctrl.GetScrollItemPattern()
+            if item_pat is None:
+                raise RuntimeError(f"Element {info['control_type']} ({info['name']!r}) does not support ScrollItemPattern")
+            item_pat.ScrollIntoView()
+            return {"scrolled_into_view": True, "element": info}
+
+        scroll_pat = ctrl.GetScrollPattern()
+        if scroll_pat is None:
+            raise RuntimeError(f"Element {info['control_type']} ({info['name']!r}) does not support ScrollPattern")
+
+        large = amount.lower().strip() != "small"
+        no_amt = auto.ScrollAmount.NoAmount
+        dec = auto.ScrollAmount.LargeDecrement if large else auto.ScrollAmount.SmallDecrement
+        inc = auto.ScrollAmount.LargeIncrement if large else auto.ScrollAmount.SmallIncrement
+        dir_map = {
+            "up": (no_amt, dec),
+            "down": (no_amt, inc),
+            "left": (dec, no_amt),
+            "right": (inc, no_amt),
+        }
+        d = direction.lower().strip()
+        if d not in dir_map:
+            raise ValueError("direction must be 'up', 'down', 'left', or 'right'")
+        h_amt, v_amt = dir_map[d]
+        steps = max(1, min(int(count), 20))
+        for _ in range(steps):
+            scroll_pat.Scroll(h_amt, v_amt)
+        return {
+            "scrolled": True,
+            "direction": d,
+            "amount": "large" if large else "small",
+            "count": steps,
+            "horizontal_percent": round(float(scroll_pat.HorizontalScrollPercent), 2),
+            "vertical_percent": round(float(scroll_pat.VerticalScrollPercent), 2),
+        }
+
+
+def list_child_dialogs(
+    hwnd: int | None = None,
+    pid: int | None = None,
+    title_contains: str | None = None,
+) -> list[dict[str, Any]]:
+    """Find visible modal/owned dialogs belonging to a parent `hwnd` or `pid`."""
+    target_pid = int(pid) if pid is not None else (get_window_pid(hwnd) if hwnd is not None else 0)
+    needle = title_contains.lower().strip() if title_contains else None
+    dialogs: list[dict[str, Any]] = []
+    for win in list_windows(only_visible=True, include_untitled=False):
+        w_hwnd = int(win["hwnd"])
+        if hwnd is not None and w_hwnd == int(hwnd):
+            continue
+        owner = int(user32.GetWindow(wintypes.HWND(w_hwnd), GW_OWNER) or 0)
+        same_owner = hwnd is not None and owner == int(hwnd)
+        same_pid = target_pid > 0 and int(win["pid"]) == target_pid
+        is_dialog_cls = win.get("class_name") == "#32770" or same_owner
+        if not (same_owner or (same_pid and is_dialog_cls)):
+            continue
+        if needle and needle not in win["title"].lower():
+            continue
+        dialogs.append({**win, "owner_hwnd": owner})
+    return dialogs
+
+
+def wait_dialog(
+    hwnd: int | None = None,
+    pid: int | None = None,
+    title_contains: str | None = None,
+    timeout_ms: int = 5000,
+    poll_ms: int = 100,
+) -> dict[str, Any]:
+    """Poll until a child/owned dialog appears for `hwnd` or `pid` (pass timeout_ms=0 to list immediately)."""
+    start = time.perf_counter()
+    if timeout_ms <= 0:
+        found = list_child_dialogs(hwnd=hwnd, pid=pid, title_contains=title_contains)
+        return {"found": bool(found), "dialogs": found, "elapsed_ms": 0}
+
+    deadline = start + max(0.05, min(timeout_ms, 20000) / 1000.0)
+    poll_s = max(0.04, min(poll_ms, 1000) / 1000.0)
+    while True:
+        found = list_child_dialogs(hwnd=hwnd, pid=pid, title_contains=title_contains)
+        if found:
+            return {"found": True, "dialogs": found, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
+        if time.perf_counter() >= deadline:
+            return {"found": False, "dialogs": [], "elapsed_ms": round((time.perf_counter() - start) * 1000)}
+        time.sleep(poll_s)

@@ -229,9 +229,20 @@ def test_stdio_end_to_end_handshake_and_tools() -> None:
                     "desktop_wait_stable",
                     "desktop_open_url",
                     "desktop_ocr",
+                    "desktop_ocr_near",
+                    "desktop_find_image",
+                    "desktop_get_pixel",
+                    "desktop_wait_cursor_idle",
                     "desktop_list_apps",
                     "desktop_launch_app",
                     "desktop_window_state",
+                    "desktop_uia_read",
+                    "desktop_uia_scroll",
+                    "desktop_wait_dialog",
+                    "desktop_keyboard_layout",
+                    "desktop_clipboard_extra",
+                    "desktop_process_control",
+                    "desktop_safety_policy",
                     "desktop_arrange_workspace",
                     "desktop_set_topmost",
                     "desktop_restore_layout",
@@ -522,8 +533,7 @@ def test_compact_ocr_cache_find_and_wait_text(monkeypatch: pytest.MonkeyPatch) -
     px, py = ocr.get_cached_ocr_point(777, 0)
     assert px > 200 and py > 300
 
-    monkeypatch.setattr(ocr, "get_window_capture_region", lambda _hwnd: {"left": 200, "top": 300, "width": 500, "height": 140})
-    monkeypatch.setattr(ocr, "_grab_pil_image", lambda **_kw: (img.copy(), 200, 300))
+    monkeypatch.setattr(ocr, "grab_window_or_screen", lambda **_kw: (img.copy(), 200, 300, "mss"))
 
     found = ocr.find_text_center("New", hwnd=777)
     assert found["text"].lower() == "new"
@@ -640,5 +650,233 @@ def test_batch_new_actions_and_paste_typing(monkeypatch: pytest.MonkeyPatch) -> 
             "uia_set_by_index",
             "type",
         ]
+        assert all("elapsed_ms" in r for r in payload["results"])
 
     asyncio.run(_run())
+
+
+def test_find_image_pixel_and_cursor_idle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from PIL import ImageDraw
+
+    hay = PILImage.new("RGB", (400, 300), (240, 240, 240))
+    draw = ImageDraw.Draw(hay)
+    draw.rectangle((180, 120, 220, 160), fill=(30, 90, 210))
+    draw.ellipse((188, 128, 212, 152), fill=(255, 220, 0))
+
+    tpl = hay.crop((180, 120, 220, 160))
+    tpl_path = tmp_path / "icon.png"
+    tpl.save(tpl_path)
+
+    monkeypatch.setattr(screen, "grab_window_or_screen", lambda **_kw: (hay, 1000, 500, "mss"))
+    found = screen.find_image(str(tpl_path), threshold=0.90)
+    assert found["found"] is True
+    assert abs(found["best"]["x"] - 1200) <= 1
+    assert abs(found["best"]["y"] - 640) <= 1
+    assert found["best"]["score"] >= 0.95
+
+    monkeypatch.setattr(
+        screen,
+        "_grab_pil_image",
+        lambda **_kw: (PILImage.new("RGB", (1, 1), (12, 34, 56)), 10, 20),
+    )
+    px = screen.get_pixel_color(10, 20)
+    assert px == {"x": 10, "y": 20, "r": 12, "g": 34, "b": 56, "hex": "#0C2238"}
+
+    states = [{"is_busy": True, "x": 1, "y": 1}, {"is_busy": False, "x": 1, "y": 1}, {"is_busy": False, "x": 1, "y": 1}]
+    monkeypatch.setattr(screen, "get_cursor_status", lambda: states.pop(0) if len(states) > 1 else states[0])
+    idle = screen.wait_cursor_idle(timeout_ms=1000, stable_ms=60, poll_ms=30)
+    assert idle["idle"] is True
+
+
+def test_ocr_diff_ocr_near_and_wait_text_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import ImageDraw, ImageFont
+    from desktop_mcp import ocr
+
+    def _make_img(text1: str, text2: str = "") -> PILImage.Image:
+        img = PILImage.new("RGBA", (700, 260), (255, 255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 40)
+        except OSError:
+            font = ImageFont.load_default(size=40)
+        draw.text((40, 30), text1, fill=(0, 0, 0, 255), font=font)
+        if text2:
+            draw.text((40, 140), text2, fill=(0, 0, 0, 255), font=font)
+        return img
+
+    img1 = _make_img("Submit 2026", "Loading 100")
+    img2 = _make_img("Submit 2026", "Create New 2027")
+
+    ocr._PREV_COMPACT_TEXTS.pop(901, None)
+    ocr.ocr_image(img1, origin_x=0, origin_y=0, compact=True, cache_key=901)
+    diff = ocr.ocr_image(img2, origin_x=0, origin_y=0, compact=True, cache_key=901, diff_from_previous=True)
+    assert diff["changed"] is True
+    assert any("Create" in line for line in diff["added_lines"])
+    assert any("Loading" in line for line in diff["removed_lines"])
+
+    monkeypatch.setattr(ocr, "grab_window_or_screen", lambda **_kw: (img2, 100, 200, "mss"))
+    near = ocr.ocr_near(anchor_text="Create", radius_x=320, radius_y=85)
+    assert near["line_count"] >= 1
+    assert any("Create" in line for line in near["lines_compact"])
+
+    gone = ocr.wait_for_text_gone("Loading", timeout_ms=400, poll_ms=80)
+    assert gone["gone"] is True
+
+
+def test_uia_invoke_read_scroll_and_dialogs(monkeypatch: pytest.MonkeyPatch) -> None:
+    invoked: list[str] = []
+    scrolled: list[tuple[Any, Any]] = []
+
+    class _FakePat:
+        def Invoke(self):
+            invoked.append("ok")
+
+    class _FakeScrollPat:
+        HorizontalScrollPercent = 0.0
+        VerticalScrollPercent = 50.0
+
+        def Scroll(self, h_amt, v_amt):
+            scrolled.append((h_amt, v_amt))
+
+    class _FakeChild:
+        def __init__(self, ctype: str, name: str):
+            self.ControlTypeName = ctype
+            self.Name = name
+            self.AutomationId = ""
+            self.ClassName = "Item"
+            self.IsEnabled = True
+            self.BoundingRectangle = SimpleNamespace(left=10, top=10, right=60, bottom=30)
+
+        def GetChildren(self):
+            return []
+
+    class _FakeBox:
+        ControlTypeName = "ListControl"
+        Name = "Items"
+        AutomationId = "lstItems"
+        ClassName = "ListBox"
+        IsEnabled = True
+        BoundingRectangle = SimpleNamespace(left=100, top=100, right=400, bottom=300)
+
+        def GetChildren(self):
+            return [_FakeChild("ListItemControl", "Row1"), _FakeChild("ListItemControl", "Row2")]
+
+        def GetValuePattern(self):
+            return None
+
+        def GetInvokePattern(self):
+            return _FakePat()
+
+        def GetGridPattern(self):
+            return SimpleNamespace(RowCount=2, ColumnCount=1)
+
+        def GetScrollPattern(self):
+            return _FakeScrollPat()
+
+    class _FakeInit:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(uia.auto, "UIAutomationInitializerInThread", _FakeInit)
+    monkeypatch.setattr(uia.auto, "SetGlobalSearchTimeout", lambda _t: None)
+    monkeypatch.setattr(uia, "_find_live_control_for_cached", lambda _h, _info: _FakeBox())
+    monkeypatch.setattr(uia, "get_cached_element", lambda _h, _idx: {"control_type": "ListControl", "name": "Items"})
+
+    inv = uia.uia_invoke(hwnd=500, element_index=0)
+    assert inv["invoked_via"] == "InvokePattern"
+    assert invoked == ["ok"]
+
+    info = uia.uia_read_control(hwnd=500, element_index=0)
+    assert info["grid"] == {"rows": 2, "columns": 1}
+    assert any("Row1" in c for c in info["children_summary"])
+
+    scr = uia.uia_scroll_control(hwnd=500, element_index=0, direction="down", count=2)
+    assert scr["scrolled"] is True and len(scrolled) == 2
+
+    monkeypatch.setattr(
+        uia,
+        "list_windows",
+        lambda **_kw: [
+            {"hwnd": 10, "pid": 77, "title": "Main", "class_name": "MainCls"},
+            {"hwnd": 11, "pid": 77, "title": "Save As", "class_name": "#32770"},
+        ],
+    )
+    monkeypatch.setattr(uia.user32, "GetWindow", lambda h, _c: 10 if getattr(h, "value", h) == 11 else 0)
+    dlg = uia.wait_dialog(hwnd=10, pid=77, timeout_ms=0)
+    assert dlg["found"] is True and dlg["dialogs"][0]["hwnd"] == 11
+
+
+def test_safety_zone_hotkey_guardrails_and_conditional_batch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from desktop_mcp import input_ctrl
+
+    try:
+        safety.configure_safety_policy(
+            protected_regions=[{"left": 0, "top": 0, "right": 500, "bottom": 500}],
+            confirm_dangerous=True,
+        )
+        with pytest.raises(PermissionError, match="protected region"):
+            server.desktop_mouse_click(x=100, y=100)
+
+        with pytest.raises(PermissionError, match="confirm_dangerous"):
+            server.desktop_press_hotkey(["alt", "f4"])
+
+        monkeypatch.setattr(input_ctrl, "press_hotkey", lambda keys: list(keys))
+        ok_hot = server.desktop_press_hotkey(["alt", "f4"], confirm_dangerous=True)
+        assert ok_hot["keys"] == ["alt", "f4"]
+
+        # Test clipboard image conversion + modifiers
+        dib_bufs: list[bytes] = []
+        sent_inputs_count: list[int] = []
+        monkeypatch.setattr(input_ctrl, "set_clipboard_dib", lambda b: dib_bufs.append(b))
+        monkeypatch.setattr(input_ctrl, "_send_inputs", lambda items: sent_inputs_count.append(len(items)))
+        monkeypatch.setattr(input_ctrl, "mouse_move", lambda x, y: (x, y))
+        monkeypatch.setattr(input_ctrl, "get_cursor_pos", lambda: (700, 700))
+
+        img_file = tmp_path / "clip.png"
+        PILImage.new("RGB", (8, 8), (10, 20, 30)).save(img_file)
+        clip_res = input_ctrl.clipboard_set_image(str(img_file))
+        assert clip_res["width"] == 8 and len(dib_bufs) == 1
+
+        mod_click = input_ctrl.mouse_click(x=700, y=700, modifiers=["ctrl"])
+        assert mod_click["modifiers"] == ["ctrl"]
+
+        # Conditional + optional + retry inside desktop_batch
+        monkeypatch.setenv("DESKTOP_MCP_DRY_RUN", "0")
+        monkeypatch.setattr(uia, "list_windows", lambda **_kw: [])
+        attempts = {"n": 0}
+
+        def _flaky_focus(hwnd: int, restore_if_minimized: bool = True) -> dict[str, Any]:
+            attempts["n"] += 1
+            if attempts["n"] < 2:
+                raise RuntimeError("transient")
+            return {"hwnd": hwnd, "focused": True}
+
+        monkeypatch.setattr(uia, "focus_window", _flaky_focus)
+        monkeypatch.setattr(server, "_check_hwnd_process", lambda _h: None)
+
+        async def _run_cond() -> None:
+            result = await server.mcp.call_tool(
+                "desktop_batch",
+                {
+                    "actions": [
+                        {"action": "wait", "ms": 5, "if_window_exists": "NonExistentWindow"},
+                        {"action": "focus_window", "hwnd": 123, "retries": 1, "retry_delay_ms": 50},
+                        {"action": "click_text", "text": "Missing", "optional": True},
+                    ]
+                },
+            )
+            blocks = getattr(result, "content", result)
+            if isinstance(blocks, tuple):
+                blocks = blocks[0]
+            payload = json.loads(blocks[0].text)
+            assert payload["results"][0]["result"]["skipped"] is True
+            assert payload["results"][1]["result"]["focused"] is True
+            assert payload["results"][2]["result"]["skipped"] is True
+            assert "elapsed_ms" in payload["results"][1]
+
+        asyncio.run(_run_cond())
+    finally:
+        safety.configure_safety_policy(clear=True)

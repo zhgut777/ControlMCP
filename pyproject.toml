@@ -10,14 +10,20 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.2.0",
     "mss>=9.0.0",
+    "numpy>=2.0.0",
     "pillow>=10.0.0",
+    "pywin32>=308",
     "uiautomation>=2.0.18",
     "winrt-runtime>=4.0.0",
     "winrt-Windows.Foundation.Collections>=4.0.0",
     "winrt-Windows.Globalization>=4.0.0",
+    "winrt-Windows.Graphics.Capture>=4.0.0",
+    "winrt-Windows.Graphics.DirectX>=4.0.0",
+    "winrt-Windows.Graphics.DirectX.Direct3D11>=4.0.0",
     "winrt-Windows.Graphics.Imaging>=4.0.0",
     "winrt-Windows.Media.Ocr>=4.0.0",
     "winrt-Windows.Storage.Streams>=4.0.0",
+    "winrt-Windows.UI>=4.0.0",
 ]
 
 [project.optional-dependencies]

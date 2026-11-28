@@ -13,10 +13,11 @@ from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
 from winrt.windows.storage.streams import DataWriter
 
-from .screen import _grab_pil_image, _grab_window_printwindow, get_window_capture_region
+from .screen import get_window_capture_region, grab_window_or_screen
 
 # Cache latest OCR line centers per target key (hwnd or 0 for full monitor)
 _OCR_CACHE: dict[int, list[dict[str, Any]]] = {}
+_PREV_COMPACT_TEXTS: dict[int, list[str]] = {}
 
 
 def _create_ocr_engine(language: str | None) -> OcrEngine:
@@ -73,6 +74,20 @@ def _run_coro(coro: Any) -> Any:
         return pool.submit(asyncio.run, coro).result()
 
 
+def _diff_compact_lines(prev_texts: list[str], curr_lines: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute added/removed OCR lines relative to previous snapshot for the same cache_key."""
+    prev_set = set(prev_texts)
+    curr_texts = [item["text"] for item in curr_lines]
+    curr_set = set(curr_texts)
+    added = [
+        f"[{item['index']}] {item['text']} @ {item['center']['x']},{item['center']['y']}"
+        for item in curr_lines
+        if item["text"] not in prev_set
+    ]
+    removed = [txt for txt in prev_texts if txt not in curr_set]
+    return {"added_lines": added, "removed_lines": removed, "changed": bool(added or removed)}
+
+
 def ocr_image(
     img: Image.Image,
     origin_x: int = 0,
@@ -81,6 +96,7 @@ def ocr_image(
     include_words: bool = False,
     compact: bool = False,
     cache_key: int = 0,
+    diff_from_previous: bool = False,
 ) -> dict[str, Any]:
     """Run Windows OCR on a PIL image and map bounding boxes to virtual-screen coordinates."""
     t0 = time.perf_counter()
@@ -123,8 +139,19 @@ def ocr_image(
         lines_out.append(entry)
         compact_lines.append(f"[{idx}] {line.text} @ {cx},{cy}")
 
+    prev_texts = _PREV_COMPACT_TEXTS.get(cache_key, [])
+    diff_info = _diff_compact_lines(prev_texts, lines_out) if diff_from_previous else None
+    _PREV_COMPACT_TEXTS[cache_key] = [item["text"] for item in lines_out]
     _OCR_CACHE[cache_key] = lines_out
     elapsed = round((time.perf_counter() - t0) * 1000, 1)
+
+    if diff_info is not None:
+        return {
+            "cache_key": cache_key,
+            "line_count": len(lines_out),
+            **diff_info,
+            "elapsed_ms": elapsed,
+        }
 
     if compact and not include_words:
         return {
@@ -151,25 +178,15 @@ def ocr_screen(
     include_words: bool = False,
     compact: bool = True,
     capture_occluded: bool = False,
+    diff_from_previous: bool = False,
 ) -> dict[str, Any]:
-    """Capture screen/window/region in memory and run fast Windows OCR."""
-    if hwnd is not None and capture_occluded:
-        grabbed = _grab_window_printwindow(hwnd)
-        if grabbed is not None:
-            img, origin_x, origin_y = grabbed
-            return ocr_image(
-                img=img,
-                origin_x=origin_x,
-                origin_y=origin_y,
-                language=language,
-                include_words=include_words,
-                compact=compact,
-                cache_key=int(hwnd),
-            )
-
-    if hwnd is not None and region is None:
-        region = get_window_capture_region(hwnd)
-    img, origin_x, origin_y = _grab_pil_image(monitor_id=monitor_id, region=region)
+    """Capture screen/window/region in memory (WGC/PrintWindow/mss) and run fast Windows OCR."""
+    img, origin_x, origin_y, _method = grab_window_or_screen(
+        monitor_id=monitor_id,
+        region=region,
+        hwnd=hwnd,
+        capture_occluded=capture_occluded,
+    )
     return ocr_image(
         img=img,
         origin_x=origin_x,
@@ -178,7 +195,68 @@ def ocr_screen(
         include_words=include_words,
         compact=compact,
         cache_key=int(hwnd) if hwnd is not None else 0,
+        diff_from_previous=diff_from_previous,
     )
+
+
+def ocr_near(
+    anchor_text: str | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    radius_x: int = 350,
+    radius_y: int = 200,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    language: str | None = None,
+    compact: bool = True,
+    capture_occluded: bool = False,
+) -> dict[str, Any]:
+    """Run tight OCR only within `radius_x` x `radius_y` around an anchor text or `(x, y)` coordinate."""
+    if anchor_text:
+        hit = find_text_center(
+            text=anchor_text,
+            hwnd=hwnd,
+            monitor_id=monitor_id,
+            language=language,
+            capture_occluded=capture_occluded,
+        )
+        cx, cy = int(hit["x"]), int(hit["y"])
+    elif x is not None and y is not None:
+        cx, cy = int(x), int(y)
+    else:
+        raise ValueError("Provide either anchor_text or both x and y for ocr_near")
+
+    img, origin_x, origin_y, _ = grab_window_or_screen(
+        monitor_id=monitor_id,
+        hwnd=hwnd,
+        capture_occluded=capture_occluded,
+    )
+    rx = max(20, min(int(radius_x), 2000))
+    ry = max(20, min(int(radius_y), 2000))
+    crop_l = max(0, cx - rx - origin_x)
+    crop_t = max(0, cy - ry - origin_y)
+    crop_r = min(img.width, cx + rx - origin_x)
+    crop_b = min(img.height, cy + ry - origin_y)
+    if crop_r <= crop_l or crop_b <= crop_t:
+        raise ValueError("Computed ocr_near region falls outside captured bounds")
+
+    cropped = img.crop((crop_l, crop_t, crop_r, crop_b))
+    res = ocr_image(
+        img=cropped,
+        origin_x=origin_x + crop_l,
+        origin_y=origin_y + crop_t,
+        language=language,
+        compact=compact,
+        cache_key=int(hwnd) if hwnd is not None else 0,
+    )
+    res["anchor"] = {"x": cx, "y": cy}
+    res["region"] = {
+        "left": origin_x + crop_l,
+        "top": origin_y + crop_t,
+        "width": crop_r - crop_l,
+        "height": crop_b - crop_t,
+    }
+    return res
 
 
 def get_cached_ocr_point(cache_key: int, ocr_index: int) -> tuple[int, int]:
@@ -279,6 +357,46 @@ def wait_for_text(
         if time.perf_counter() >= deadline:
             return {
                 "found": False,
+                "text": text,
+                "elapsed_ms": round((time.perf_counter() - start) * 1000),
+            }
+        time.sleep(poll_s)
+
+
+def wait_for_text_gone(
+    text: str,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    timeout_ms: int = 8000,
+    poll_ms: int = 250,
+    match_case: bool = False,
+    capture_occluded: bool = False,
+) -> dict[str, Any]:
+    """Poll OCR until target text disappears from a window or screen region."""
+    deadline = time.perf_counter() + max(0.1, min(timeout_ms, 20000) / 1000.0)
+    poll_s = max(0.08, min(poll_ms, 2000) / 1000.0)
+    start = time.perf_counter()
+    while True:
+        try:
+            find_text_center(
+                text=text,
+                hwnd=hwnd,
+                monitor_id=monitor_id,
+                region=region,
+                match_case=match_case,
+                index=0,
+                capture_occluded=capture_occluded,
+            )
+        except LookupError:
+            return {
+                "gone": True,
+                "text": text,
+                "elapsed_ms": round((time.perf_counter() - start) * 1000),
+            }
+        if time.perf_counter() >= deadline:
+            return {
+                "gone": False,
                 "text": text,
                 "elapsed_ms": round((time.perf_counter() - start) * 1000),
             }

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import io
 from pathlib import Path
@@ -10,9 +12,17 @@ import time
 from typing import Any
 
 import mss
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
-from .winapi import ensure_dpi_aware, get_cursor_pos, get_virtual_screen_bounds, get_window_rect, user32
+from .winapi import (
+    ensure_dpi_aware,
+    get_cursor_pos,
+    get_cursor_status,
+    get_virtual_screen_bounds,
+    get_window_rect,
+    user32,
+)
 from ctypes import wintypes
 import ctypes
 
@@ -381,6 +391,133 @@ def get_window_capture_region(hwnd: int) -> dict[str, int]:
     }
 
 
+def _crop_dwm_frame(img: Image.Image, win_left: int, win_top: int, hwnd: int) -> tuple[Image.Image, int, int]:
+    """Crop invisible Win11 shadow border to align bitmap origin/size with DWM extended frame bounds."""
+    w, h_px = img.size
+    try:
+        dwm_l, dwm_t, dwm_r, dwm_b = get_window_rect(hwnd)
+    except OSError:
+        return img, win_left, win_top
+    crop_l = max(0, dwm_l - win_left)
+    crop_t = max(0, dwm_t - win_top)
+    crop_r = min(w, dwm_r - win_left)
+    crop_b = min(h_px, dwm_b - win_top)
+    if crop_r > crop_l and crop_b > crop_t:
+        if (crop_l, crop_t, crop_r, crop_b) != (0, 0, w, h_px):
+            img = img.crop((crop_l, crop_t, crop_r, crop_b))
+        return img, win_left + crop_l, win_top + crop_t
+    return img, win_left, win_top
+
+
+def _run_async_coro(coro: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+_wgc_lock = threading.Lock()
+_wgc_device_cache: Any = None
+
+
+def _get_wgc_direct3d_device() -> Any:
+    """Create and cache a WinRT IDirect3DDevice backed by D3D11 BGRA support."""
+    global _wgc_device_cache
+    if _wgc_device_cache is not None:
+        return _wgc_device_cache
+    with _wgc_lock:
+        if _wgc_device_cache is not None:
+            return _wgc_device_cache
+        import winrt._winrt as w_rt
+        import winrt.windows.graphics.directx.direct3d11 as wgdd
+
+        d3d11 = ctypes.WinDLL("d3d11")
+        dev = ctypes.c_void_p()
+        hr = d3d11.D3D11CreateDevice(None, 1, None, 0x20, None, 0, 7, ctypes.byref(dev), None, None)
+        if hr != 0 or not dev.value:
+            raise OSError(f"D3D11CreateDevice failed: {hr:#x}")
+        insp = ctypes.c_void_p()
+        hr2 = d3d11.CreateDirect3D11DeviceFromDXGIDevice(dev, ctypes.byref(insp))
+        if hr2 != 0 or not insp.value:
+            raise OSError(f"CreateDirect3D11DeviceFromDXGIDevice failed: {hr2:#x}")
+
+        cap_fn = ctypes.pythonapi.PyCapsule_New
+        cap_fn.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+        cap_fn.restype = ctypes.py_object
+        capsule = cap_fn(insp.value, b"winrt.interface", None)
+        _wgc_device_cache = w_rt.wrap_interface(capsule, wgdd.IDirect3DDevice)
+        return _wgc_device_cache
+
+
+def _grab_window_wgc(hwnd: int, timeout_s: float = 0.45) -> tuple[Image.Image, int, int] | None:
+    """Capture a window via Windows.Graphics.Capture (supports occluded and GPU/DirectX windows)."""
+    from .winapi import RECT
+
+    h = wintypes.HWND(hwnd)
+    if not user32.IsWindow(h) or user32.IsIconic(h):
+        return None
+    win_rect = RECT()
+    if not user32.GetWindowRect(h, ctypes.byref(win_rect)):
+        return None
+
+    try:
+        import winrt.windows.graphics.capture as wgc
+        import winrt.windows.graphics.directx as wgdx
+        import winrt.windows.graphics.imaging as wgi
+        import winrt.windows.storage.streams as wss
+
+        item = wgc.GraphicsCaptureItem.try_create_from_window_id((int(hwnd),))
+        if item is None or item.size.width <= 0 or item.size.height <= 0:
+            return None
+
+        dev = _get_wgc_direct3d_device()
+        pool = wgc.Direct3D11CaptureFramePool.create_free_threaded(
+            dev,
+            wgdx.DirectXPixelFormat.B8_G8_R8_A8_UINT_NORMALIZED,
+            1,
+            item.size,
+        )
+        session = pool.create_capture_session(item)
+        for attr, val in (("is_border_required", False), ("is_cursor_capture_enabled", False)):
+            try:
+                setattr(session, attr, val)
+            except Exception:
+                pass
+        try:
+            session.start_capture()
+            deadline = time.perf_counter() + timeout_s
+            frame = None
+            while time.perf_counter() < deadline:
+                frame = pool.try_get_next_frame()
+                if frame is not None:
+                    break
+                time.sleep(0.01)
+            if frame is None:
+                return None
+            with frame:
+                sb = _run_async_coro(wgi.SoftwareBitmap.create_copy_from_surface_async(frame.surface))
+                w_px, h_px = int(sb.pixel_width), int(sb.pixel_height)
+                buf = wss.Buffer(w_px * h_px * 4)
+                sb.copy_to_buffer(buf)
+                img = Image.frombytes("RGB", (w_px, h_px), bytes(buf), "raw", "BGRX")
+                if img.getbbox() is None:
+                    return None
+                return _crop_dwm_frame(img, win_rect.left, win_rect.top, hwnd)
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+            try:
+                pool.close()
+            except Exception:
+                pass
+    except Exception:
+        return None
+
+
 def _grab_window_printwindow(hwnd: int) -> tuple[Image.Image, int, int] | None:
     """Capture a window via PrintWindow(PW_RENDERFULLCONTENT=2), working even when occluded."""
     from .winapi import BITMAPINFOHEADER, RECT, gdi32
@@ -431,17 +568,7 @@ def _grab_window_printwindow(hwnd: int) -> tuple[Image.Image, int, int] | None:
         if img.getbbox() is None:
             return None
 
-        # Crop invisible Win11 shadow border to match DWM bounds
-        dwm_l, dwm_t, dwm_r, dwm_b = get_window_rect(hwnd)
-        crop_l = max(0, dwm_l - win_rect.left)
-        crop_t = max(0, dwm_t - win_rect.top)
-        crop_r = min(w, dwm_r - win_rect.left)
-        crop_b = min(h_px, dwm_b - win_rect.top)
-        if crop_r > crop_l and crop_b > crop_t:
-            if (crop_l, crop_t, crop_r, crop_b) != (0, 0, w, h_px):
-                img = img.crop((crop_l, crop_t, crop_r, crop_b))
-            return img, win_rect.left + crop_l, win_rect.top + crop_t
-        return img, win_rect.left, win_rect.top
+        return _crop_dwm_frame(img, win_rect.left, win_rect.top, hwnd)
     finally:
         if old_bmp and mem_dc:
             gdi32.SelectObject(mem_dc, old_bmp)
@@ -450,6 +577,28 @@ def _grab_window_printwindow(hwnd: int) -> tuple[Image.Image, int, int] | None:
         if mem_dc:
             gdi32.DeleteDC(mem_dc)
         user32.ReleaseDC(h, hwnd_dc)
+
+
+def grab_window_or_screen(
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    hwnd: int | None = None,
+    capture_occluded: bool = False,
+) -> tuple[Image.Image, int, int, str]:
+    """Grab an image of a window, region, or monitor, returning (img, origin_x, origin_y, method)."""
+    ensure_dpi_aware()
+    if hwnd is not None and capture_occluded and region is None:
+        wgc_res = _grab_window_wgc(hwnd)
+        if wgc_res is not None:
+            return wgc_res[0], wgc_res[1], wgc_res[2], "wgc"
+        pw_res = _grab_window_printwindow(hwnd)
+        if pw_res is not None:
+            return pw_res[0], pw_res[1], pw_res[2], "printwindow"
+
+    if hwnd is not None and region is None:
+        region = get_window_capture_region(hwnd)
+    img, ox, oy = _grab_pil_image(monitor_id=monitor_id, region=region)
+    return img, ox, oy, "mss"
 
 
 def capture_window(
@@ -463,27 +612,15 @@ def capture_window(
     capture_occluded: bool = False,
     save_path: str | None = None,
 ) -> CaptureResult:
-    """Capture a window handle. Set `capture_occluded=True` to use PrintWindow even if overlapped."""
-    if capture_occluded:
-        grabbed = _grab_window_printwindow(hwnd)
-        if grabbed is not None:
-            img, origin_x, origin_y = grabbed
-            return _encode_capture_image(
-                img=img,
-                origin_x=origin_x,
-                origin_y=origin_y,
-                max_width=max_width,
-                image_format=image_format,
-                show_cursor=show_cursor,
-                grid=grid,
-                grid_step=grid_step,
-                grayscale=grayscale,
-                save_path=save_path,
-            )
-
-    region = get_window_capture_region(hwnd)
-    return capture_screen(
-        region=region,
+    """Capture a window handle. Set `capture_occluded=True` to use WGC/PrintWindow even if overlapped."""
+    img, origin_x, origin_y, _method = grab_window_or_screen(
+        hwnd=hwnd,
+        capture_occluded=capture_occluded,
+    )
+    return _encode_capture_image(
+        img=img,
+        origin_x=origin_x,
+        origin_y=origin_y,
         max_width=max_width,
         image_format=image_format,
         show_cursor=show_cursor,
@@ -492,3 +629,272 @@ def capture_window(
         grayscale=grayscale,
         save_path=save_path,
     )
+
+
+def _score_patch(hay_patch: np.ndarray, tpl_arr: np.ndarray) -> float:
+    """Compute similarity score in [0..1] combining ZNCC and L1 accuracy."""
+    mad_score = 1.0 - float(np.mean(np.abs(hay_patch - tpl_arr))) / 255.0
+    t_std = float(np.std(tpl_arr))
+    if t_std < 2.0:
+        return max(0.0, mad_score)
+    h_mean = float(np.mean(hay_patch))
+    h_std = float(np.std(hay_patch))
+    if h_std < 1e-5:
+        return 0.0
+    zncc = float(np.mean((hay_patch - h_mean) * (tpl_arr - float(np.mean(tpl_arr))))) / (h_std * t_std)
+    return max(0.0, min(1.0, 0.5 * max(0.0, zncc) + 0.5 * mad_score))
+
+
+def find_image_in_pil(
+    haystack_img: Image.Image,
+    template_img: Image.Image,
+    origin_x: int = 0,
+    origin_y: int = 0,
+    threshold: float = 0.88,
+    max_results: int = 5,
+    grayscale: bool = True,
+) -> dict[str, Any]:
+    """Locate occurrences of `template_img` inside `haystack_img` via coarse-to-fine NumPy matching."""
+    t0 = time.perf_counter()
+    mode = "L" if grayscale else "RGB"
+    h_img = haystack_img.convert(mode)
+    t_img = template_img.convert(mode)
+    tw, th = t_img.size
+    hw, hh = h_img.size
+    if tw <= 0 or th <= 0:
+        raise ValueError("Template image dimensions must be positive")
+    if tw > hw or th > hh:
+        raise ValueError(f"Template ({tw}x{th}) is larger than target capture ({hw}x{hh})")
+
+    h_arr = np.asarray(h_img, dtype=np.float32)
+    t_arr = np.asarray(t_img, dtype=np.float32)
+
+    # Coarse pass (2x downsample when large enough) to quickly shortlist candidate coordinates
+    scale = 2 if (tw >= 14 and th >= 14 and hw >= 64 and hh >= 64) else 1
+    if scale == 2:
+        h_small = np.asarray(h_img.resize((hw // 2, hh // 2), Image.Resampling.BILINEAR), dtype=np.float32)
+        t_small = np.asarray(t_img.resize((max(4, tw // 2), max(4, th // 2)), Image.Resampling.BILINEAR), dtype=np.float32)
+    else:
+        h_small, t_small = h_arr, t_arr
+
+    sh_h, sh_w = t_small.shape[0], t_small.shape[1]
+    windows = np.lib.stride_tricks.sliding_window_view(h_small, t_small.shape)
+    # Collapse template axes to compute fast MAD map over coarse image
+    diff_axes = tuple(range(2, windows.ndim))
+    coarse_mad = np.mean(np.abs(windows - t_small), axis=diff_axes)
+
+    # Select top coarse candidates below generous coarse bound
+    flat_order = np.argsort(coarse_mad.ravel())
+    cand_limit = min(len(flat_order), max(40, max_results * 15))
+    coarse_w = coarse_mad.shape[1]
+
+    raw_hits: list[tuple[float, int, int]] = []
+    seen_buckets: set[tuple[int, int]] = set()
+    rad = 2 if scale == 2 else 0
+    for flat_idx in flat_order[:cand_limit]:
+        cy_s, cx_s = divmod(int(flat_idx), coarse_w)
+        if scale == 2 and float(coarse_mad[cy_s, cx_s]) > (1.0 - max(0.4, threshold - 0.25)) * 255.0:
+            break
+        bx, by = cx_s * scale, cy_s * scale
+        bucket = (bx // max(4, tw // 3), by // max(4, th // 3))
+        if bucket in seen_buckets:
+            continue
+        seen_buckets.add(bucket)
+
+        best_s = -1.0
+        best_xy = (bx, by)
+        for dy in range(-rad, rad + 1):
+            for dx in range(-rad, rad + 1):
+                px = bx + dx
+                py = by + dy
+                if 0 <= px <= hw - tw and 0 <= py <= hh - th:
+                    patch = h_arr[py : py + th, px : px + tw]
+                    sc = _score_patch(patch, t_arr)
+                    if sc > best_s:
+                        best_s = sc
+                        best_xy = (px, py)
+        if best_s >= threshold:
+            raw_hits.append((best_s, best_xy[0], best_xy[1]))
+
+    raw_hits.sort(key=lambda item: item[0], reverse=True)
+    matches: list[dict[str, Any]] = []
+    for sc, px, py in raw_hits:
+        if any(abs((origin_x + px + tw // 2) - m["x"]) < max(4, tw // 2) and abs((origin_y + py + th // 2) - m["y"]) < max(4, th // 2) for m in matches):
+            continue
+        left = origin_x + px
+        top = origin_y + py
+        matches.append(
+            {
+                "score": round(sc, 4),
+                "x": left + tw // 2,
+                "y": top + th // 2,
+                "rect": {"left": left, "top": top, "right": left + tw, "bottom": top + th},
+            }
+        )
+        if len(matches) >= max_results:
+            break
+
+    return {
+        "found": bool(matches),
+        "match_count": len(matches),
+        "matches": matches,
+        "best": matches[0] if matches else None,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+def find_image(
+    template_path: str,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    threshold: float = 0.88,
+    max_results: int = 5,
+    grayscale: bool = True,
+    capture_occluded: bool = False,
+) -> dict[str, Any]:
+    """Search the screen, monitor, or window for a template PNG/BMP/JPEG image."""
+    tpl_file = Path(template_path).expanduser()
+    if not tpl_file.exists():
+        raise FileNotFoundError(f"Template image not found: {tpl_file}")
+    tpl_img = Image.open(tpl_file)
+    hay_img, ox, oy, _method = grab_window_or_screen(
+        monitor_id=monitor_id,
+        region=region,
+        hwnd=hwnd,
+        capture_occluded=capture_occluded,
+    )
+    return find_image_in_pil(
+        haystack_img=hay_img,
+        template_img=tpl_img,
+        origin_x=ox,
+        origin_y=oy,
+        threshold=threshold,
+        max_results=max_results,
+        grayscale=grayscale,
+    )
+
+
+def wait_for_image(
+    template_path: str,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    threshold: float = 0.88,
+    timeout_ms: int = 8000,
+    poll_ms: int = 200,
+    grayscale: bool = True,
+    capture_occluded: bool = False,
+) -> dict[str, Any]:
+    """Poll until `template_path` appears on screen or inside `hwnd`."""
+    tpl_file = Path(template_path).expanduser()
+    if not tpl_file.exists():
+        raise FileNotFoundError(f"Template image not found: {tpl_file}")
+    tpl_img = Image.open(tpl_file)
+
+    deadline = time.perf_counter() + max(0.1, min(timeout_ms, 20000) / 1000.0)
+    poll_s = max(0.05, min(poll_ms, 2000) / 1000.0)
+    start = time.perf_counter()
+    while True:
+        hay_img, ox, oy, _ = grab_window_or_screen(
+            monitor_id=monitor_id,
+            region=region,
+            hwnd=hwnd,
+            capture_occluded=capture_occluded,
+        )
+        res = find_image_in_pil(
+            haystack_img=hay_img,
+            template_img=tpl_img,
+            origin_x=ox,
+            origin_y=oy,
+            threshold=threshold,
+            max_results=1,
+            grayscale=grayscale,
+        )
+        if res["found"]:
+            return {
+                "found": True,
+                **res["best"],
+                "elapsed_ms": round((time.perf_counter() - start) * 1000),
+            }
+        if time.perf_counter() >= deadline:
+            return {"found": False, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
+        time.sleep(poll_s)
+
+
+def get_pixel_color(x: int, y: int) -> dict[str, Any]:
+    """Read exact RGB color of a single virtual-screen pixel `(x, y)`."""
+    ensure_dpi_aware()
+    img, _, _ = _grab_pil_image(region={"left": int(x), "top": int(y), "width": 1, "height": 1})
+    r, g, b = img.getpixel((0, 0))[:3]
+    return {"x": int(x), "y": int(y), "r": int(r), "g": int(g), "b": int(b), "hex": f"#{r:02X}{g:02X}{b:02X}"}
+
+
+def wait_pixel_color(
+    x: int,
+    y: int,
+    target_rgb: tuple[int, int, int] | None = None,
+    tolerance: int = 12,
+    wait_for_change: bool = False,
+    timeout_ms: int = 5000,
+    poll_ms: int = 80,
+) -> dict[str, Any]:
+    """Wait until pixel `(x, y)` matches `target_rgb` (within tolerance) or changes from initial color."""
+    if target_rgb is None and not wait_for_change:
+        raise ValueError("Provide target_rgb or set wait_for_change=True")
+
+    start = time.perf_counter()
+    deadline = start + max(0.05, min(timeout_ms, 20000) / 1000.0)
+    poll_s = max(0.03, min(poll_ms, 1000) / 1000.0)
+    initial = get_pixel_color(x, y)
+    tol = max(0, int(tolerance))
+
+    def _matches(cur: dict[str, Any], ref: tuple[int, int, int]) -> bool:
+        return (
+            abs(cur["r"] - ref[0]) <= tol
+            and abs(cur["g"] - ref[1]) <= tol
+            and abs(cur["b"] - ref[2]) <= tol
+        )
+
+    while True:
+        cur = get_pixel_color(x, y)
+        if target_rgb is not None and _matches(cur, target_rgb):
+            return {"matched": True, "pixel": cur, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
+        if wait_for_change and not _matches(cur, (initial["r"], initial["g"], initial["b"])):
+            return {
+                "matched": True,
+                "changed": True,
+                "initial": initial,
+                "pixel": cur,
+                "elapsed_ms": round((time.perf_counter() - start) * 1000),
+            }
+        if time.perf_counter() >= deadline:
+            return {"matched": False, "pixel": cur, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
+        time.sleep(poll_s)
+
+
+def wait_cursor_idle(
+    timeout_ms: int = 10000,
+    stable_ms: int = 200,
+    poll_ms: int = 80,
+) -> dict[str, Any]:
+    """Wait until Windows cursor is no longer busy (IDC_WAIT / IDC_APPSTARTING) for `stable_ms`."""
+    start = time.perf_counter()
+    deadline = start + max(0.1, min(timeout_ms, 30000) / 1000.0)
+    stable_s = max(0.05, min(stable_ms, 5000) / 1000.0)
+    poll_s = max(0.03, min(poll_ms, 1000) / 1000.0)
+    idle_since: float | None = None
+
+    while True:
+        status = get_cursor_status()
+        now = time.perf_counter()
+        if not status["is_busy"]:
+            if idle_since is None:
+                idle_since = now
+            if now - idle_since >= stable_s:
+                return {"idle": True, "cursor": status, "elapsed_ms": round((now - start) * 1000)}
+        else:
+            idle_since = None
+        if now >= deadline:
+            return {"idle": False, "cursor": status, "elapsed_ms": round((now - start) * 1000)}
+        time.sleep(poll_s)

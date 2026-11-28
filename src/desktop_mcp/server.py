@@ -12,20 +12,41 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import ImageContent, TextContent
 
 from . import apps, input_ctrl, ocr, screen, uia
-from .safety import audit_action, check_process_allowed, configure_logging, is_dry_run
-from .winapi import ensure_dpi_aware, get_cursor_pos, get_process_name, get_window_pid, get_window_rect, user32
+from .safety import (
+    audit_action,
+    check_hotkey_allowed,
+    check_point_allowed,
+    check_process_allowed,
+    configure_logging,
+    configure_safety_policy,
+    get_safety_policy,
+    is_dry_run,
+)
+from .winapi import (
+    ensure_dpi_aware,
+    get_cursor_pos,
+    get_cursor_status,
+    get_keyboard_layout,
+    get_process_name,
+    get_window_pid,
+    get_window_rect,
+    is_window_hung,
+    list_processes,
+    set_keyboard_layout,
+    terminate_process,
+    user32,
+)
 
 INSTRUCTIONS = """\
 Windows desktop screen reading and full control server.
 Recommended fast & chat-safe workflow:
 1. Launch or discover installed/running apps directly via `desktop_list_apps` / `desktop_launch_app` (or `"launch_app"` in `desktop_batch`) without Win+R menus.
-2. Before interacting with a full-screen window, call `desktop_arrange_workspace` (or `"arrange_workspace"` inside `desktop_batch`) so the Antigravity chat stays visible side-by-side without overlapping the target window.
-3. Prefer `desktop_window_state` (returns `focused_element`, compact indexed UIA tree `[idx]`, and optional OCR in one compact payload) or `desktop_ocr` (`compact=True` returns `[idx] text @ x,y`) BEFORE taking screenshots. You can pass `element_index`, `ocr_index`, or window-relative `(x, y)` with `hwnd` directly to `desktop_mouse_click` or `desktop_batch`.
-4. Use `desktop_batch` to execute multi-step sequences (`launch_app`, `arrange_workspace`, `open_url`, `focus_window`, `window_state`, `click`, `click_text`, `type`, `hotkey`, `scroll`, `wait_stable`, `wait_text`, `ocr`) in ONE tool call. Use `capture_occluded=True` when reading or screenshotting an obscured window.
-5. When a visual screenshot is needed, pass `grid=True` (and `region` / `desktop_capture_window` instead of full monitor when possible). If `save_path` is passed with `return_image=False`, only the file path is returned so a fast `flash`/`flash_lite` subagent can inspect it without bloating the main context.
-6. All mouse coordinates are physical virtual-desktop pixels unless `hwnd` + `relative=True` is passed. If a screenshot was resized (`scale_x != 1` or `scale_y != 1`), convert image coordinates via:
-   screen_x = origin_x + round(image_x * scale_x)
-   screen_y = origin_y + round(image_y * scale_y)
+2. Before interacting with a full-screen window, call `desktop_arrange_workspace` (or `"arrange_workspace"` inside `desktop_batch`) so the Antigravity chat stays visible side-by-side without overlapping the target window. Use `desktop_safety_policy(protect_chat=True)` to forbid accidental clicks on Antigravity.
+3. Prefer `desktop_window_state` (returns `focused_element`, compact indexed UIA tree `[idx]`, and optional OCR), `desktop_ocr` (`compact=True` or `diff_from_previous=True`), or `desktop_ocr_near` BEFORE taking screenshots. You can pass `element_index`, `ocr_index`, or window-relative `(x, y)` with `hwnd` directly to `desktop_mouse_click` or `desktop_batch`.
+4. For icon toolbars or non-text controls, use `desktop_find_image` / `"click_image"`. Use `desktop_uia_read`, `desktop_uia_invoke`, `desktop_uia_scroll`, and `desktop_wait_dialog` for native controls/dialogs without moving the mouse.
+5. Use `desktop_batch` with conditional steps (`if_text_exists`, `if_window_exists`, `optional`, `retries`) and waits (`wait_stable`, `wait_text`, `wait_text_gone`, `wait_window_closed`, `wait_cursor_idle`, `wait_pixel`, `wait_dialog`) to run multi-step workflows in ONE call with per-step `elapsed_ms`.
+6. Use `capture_occluded=True` (Windows.Graphics.Capture + PrintWindow fallback) when reading or screenshotting an obscured or GPU-rendered window.
+7. When a visual screenshot is needed, pass `grid=True` and `return_image=False` with `save_path` so a fast `flash`/`flash_lite` subagent can inspect it without bloating main context. All mouse coordinates are physical virtual-desktop pixels unless `hwnd` + `relative=True` is passed.
 """
 
 mcp = MCPServer(
@@ -149,8 +170,9 @@ def desktop_ocr(
     include_words: bool = False,
     compact: bool = True,
     capture_occluded: bool = False,
+    diff_from_previous: bool = False,
 ) -> dict[str, Any]:
-    """Run fast local Windows OCR on a window, monitor, or region. Compact mode returns '[idx] text @ x,y' inline."""
+    """Run fast local Windows OCR on a window, monitor, or region. Supports compact '[idx] text @ x,y' and diffs."""
     if hwnd is not None:
         _check_hwnd_process(hwnd)
     region: dict[str, int] | None = None
@@ -166,7 +188,125 @@ def desktop_ocr(
         include_words=include_words,
         compact=compact,
         capture_occluded=capture_occluded,
+        diff_from_previous=diff_from_previous,
     )
+
+
+@mcp.tool()
+def desktop_ocr_near(
+    anchor_text: str | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    radius_x: int = 350,
+    radius_y: int = 200,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    language: str | None = None,
+    compact: bool = True,
+    capture_occluded: bool = False,
+) -> dict[str, Any]:
+    """Run tight OCR only around `anchor_text` or `(x, y)` within `radius_x` x `radius_y` pixels."""
+    if hwnd is not None:
+        _check_hwnd_process(hwnd)
+    return ocr.ocr_near(
+        anchor_text=anchor_text,
+        x=x,
+        y=y,
+        radius_x=radius_x,
+        radius_y=radius_y,
+        hwnd=hwnd,
+        monitor_id=monitor_id,
+        language=language,
+        compact=compact,
+        capture_occluded=capture_occluded,
+    )
+
+
+@mcp.tool()
+def desktop_find_image(
+    template_path: str,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    left: int | None = None,
+    top: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    threshold: float = 0.88,
+    max_results: int = 5,
+    grayscale: bool = True,
+    capture_occluded: bool = False,
+    wait_timeout_ms: int = 0,
+) -> dict[str, Any]:
+    """Locate a template icon/image on screen or inside `hwnd` (pass wait_timeout_ms > 0 to poll)."""
+    if hwnd is not None:
+        _check_hwnd_process(hwnd)
+    region: dict[str, int] | None = None
+    if any(v is not None for v in (left, top, width, height)):
+        if None in (left, top, width, height):
+            raise ValueError("Provide all four of left, top, width, height when specifying a region")
+        region = {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
+    if wait_timeout_ms > 0:
+        return screen.wait_for_image(
+            template_path=template_path,
+            hwnd=hwnd,
+            monitor_id=monitor_id,
+            region=region,
+            threshold=threshold,
+            timeout_ms=wait_timeout_ms,
+            grayscale=grayscale,
+            capture_occluded=capture_occluded,
+        )
+    return screen.find_image(
+        template_path=template_path,
+        hwnd=hwnd,
+        monitor_id=monitor_id,
+        region=region,
+        threshold=threshold,
+        max_results=max_results,
+        grayscale=grayscale,
+        capture_occluded=capture_occluded,
+    )
+
+
+@mcp.tool()
+def desktop_get_pixel(
+    x: int,
+    y: int,
+    target_r: int | None = None,
+    target_g: int | None = None,
+    target_b: int | None = None,
+    tolerance: int = 12,
+    wait_for_change: bool = False,
+    timeout_ms: int = 0,
+) -> dict[str, Any]:
+    """Read pixel color at `(x, y)` or wait until it matches target RGB / changes."""
+    target_rgb = (
+        (int(target_r), int(target_g), int(target_b))
+        if None not in (target_r, target_g, target_b)
+        else None
+    )
+    if timeout_ms > 0 or target_rgb is not None or wait_for_change:
+        return screen.wait_pixel_color(
+            x=x,
+            y=y,
+            target_rgb=target_rgb,
+            tolerance=tolerance,
+            wait_for_change=wait_for_change,
+            timeout_ms=max(100, timeout_ms) if timeout_ms > 0 else 5000,
+        )
+    return screen.get_pixel_color(x=x, y=y)
+
+
+@mcp.tool()
+def desktop_wait_cursor_idle(
+    timeout_ms: int = 10000,
+    stable_ms: int = 200,
+    poll_ms: int = 80,
+) -> dict[str, Any]:
+    """Wait until the Windows cursor is no longer busy (hourglass/app-starting) for `stable_ms`."""
+    if timeout_ms <= 0:
+        return get_cursor_status()
+    return screen.wait_cursor_idle(timeout_ms=timeout_ms, stable_ms=stable_ms, poll_ms=poll_ms)
 
 
 @mcp.tool()
@@ -334,8 +474,10 @@ def desktop_uia_invoke(
     control_type: str | None = None,
     automation_id: str | None = None,
     index: int = 0,
+    element_index: int | None = None,
+    fallback_click: bool = True,
 ) -> dict[str, Any]:
-    """Invoke/toggle/select a UI element via Windows UI Automation without moving the mouse."""
+    """Invoke/toggle/select a UI element via UIA (by filter or cached `element_index`), falling back to click."""
     _check_hwnd_process(hwnd)
     audit_action(
         "desktop_uia_invoke",
@@ -345,16 +487,94 @@ def desktop_uia_invoke(
             "control_type": control_type,
             "automation_id": automation_id,
             "index": index,
+            "element_index": element_index,
         },
     )
     if is_dry_run():
-        return {"dry_run": True, "name": name, "automation_id": automation_id}
+        return {"dry_run": True, "name": name, "automation_id": automation_id, "element_index": element_index}
     return uia.uia_invoke(
         hwnd=hwnd,
         name=name,
         control_type=control_type,
         automation_id=automation_id,
         index=index,
+        element_index=element_index,
+        fallback_click=fallback_click,
+    )
+
+
+@mcp.tool()
+def desktop_uia_read(
+    hwnd: int | None = None,
+    element_index: int | None = None,
+    name: str | None = None,
+    control_type: str | None = None,
+    automation_id: str | None = None,
+    index: int = 0,
+    max_children: int = 40,
+) -> dict[str, Any]:
+    """Read detailed UIA control state (value, toggle, selection, grid size, immediate children) without clicking."""
+    _check_hwnd_process(hwnd)
+    return uia.uia_read_control(
+        hwnd=hwnd,
+        element_index=element_index,
+        name=name,
+        control_type=control_type,
+        automation_id=automation_id,
+        index=index,
+        max_children=max_children,
+    )
+
+
+@mcp.tool()
+def desktop_uia_scroll(
+    hwnd: int | None = None,
+    element_index: int | None = None,
+    name: str | None = None,
+    control_type: str | None = None,
+    automation_id: str | None = None,
+    index: int = 0,
+    direction: str = "down",
+    amount: str = "page",
+    count: int = 1,
+    scroll_into_view: bool = False,
+) -> dict[str, Any]:
+    """Scroll a UIA ScrollPattern container or bring a cached/filtered item into view without moving the mouse."""
+    _check_hwnd_process(hwnd)
+    audit_action("desktop_uia_scroll", {"hwnd": hwnd, "element_index": element_index, "direction": direction})
+    if is_dry_run():
+        return {"dry_run": True, "hwnd": hwnd, "direction": direction, "scroll_into_view": scroll_into_view}
+    return uia.uia_scroll_control(
+        hwnd=hwnd,
+        element_index=element_index,
+        name=name,
+        control_type=control_type,
+        automation_id=automation_id,
+        index=index,
+        direction=direction,
+        amount=amount,
+        count=count,
+        scroll_into_view=scroll_into_view,
+    )
+
+
+@mcp.tool()
+def desktop_wait_dialog(
+    hwnd: int | None = None,
+    pid: int | None = None,
+    title_contains: str | None = None,
+    timeout_ms: int = 5000,
+    poll_ms: int = 100,
+) -> dict[str, Any]:
+    """List or wait for modal/owned child dialogs belonging to `hwnd` or `pid` (pass timeout_ms=0 to list)."""
+    if hwnd is not None:
+        _check_hwnd_process(hwnd)
+    return uia.wait_dialog(
+        hwnd=hwnd,
+        pid=pid,
+        title_contains=title_contains,
+        timeout_ms=timeout_ms,
+        poll_ms=poll_ms,
     )
 
 
@@ -421,15 +641,17 @@ def _execute_click(
     ocr_index: int | None = None,
     ocr_cache_key: int | None = None,
     activate_window: bool = True,
+    modifiers: list[str] | None = None,
     dry: bool = False,
 ) -> dict[str, Any]:
-    """Shared click resolver supporting absolute, window-relative, UIA element_index, and ocr_index targets."""
+    """Shared click resolver supporting absolute, window-relative, element_index, ocr_index, and modifiers."""
     if hwnd is not None:
         _check_hwnd_process(hwnd)
     else:
         _check_hwnd_process(None)
 
     if dry:
+        check_point_allowed(x, y)
         return {
             "dry_run": True,
             "x": x,
@@ -440,6 +662,7 @@ def _execute_click(
             "relative": relative,
             "element_index": element_index,
             "ocr_index": ocr_index,
+            "modifiers": modifiers,
         }
 
     if hwnd is not None and activate_window:
@@ -448,6 +671,19 @@ def _execute_click(
     if element_index is not None:
         if hwnd is None:
             raise ValueError("hwnd is required when clicking by element_index")
+        elem = uia.get_cached_element(hwnd, element_index)
+        c = elem["center"]
+        check_point_allowed(c["x"], c["y"])
+        if modifiers:
+            res = input_ctrl.mouse_click(
+                x=c["x"],
+                y=c["y"],
+                button=button,
+                clicks=clicks,
+                interval_ms=interval_ms,
+                modifiers=modifiers,
+            )
+            return {"element_index": element_index, "name": elem["name"], **res}
         return uia.click_by_index(
             hwnd=hwnd,
             element_index=element_index,
@@ -458,7 +694,11 @@ def _execute_click(
     if ocr_index is not None:
         cache_key = ocr_cache_key if ocr_cache_key is not None else (hwnd if hwnd is not None else 0)
         tx, ty = ocr.get_cached_ocr_point(cache_key=cache_key, ocr_index=ocr_index)
-        res = input_ctrl.mouse_click(x=tx, y=ty, button=button, clicks=clicks, interval_ms=interval_ms)
+        check_point_allowed(tx, ty)
+        click_kw: dict[str, Any] = {"x": tx, "y": ty, "button": button, "clicks": clicks, "interval_ms": interval_ms}
+        if modifiers:
+            click_kw["modifiers"] = modifiers
+        res = input_ctrl.mouse_click(**click_kw)
         return {"ocr_index": ocr_index, "cache_key": cache_key, **res}
 
     tx = x
@@ -468,7 +708,11 @@ def _execute_click(
         tx = left + tx
         ty = top + ty
 
-    return input_ctrl.mouse_click(x=tx, y=ty, button=button, clicks=clicks, interval_ms=interval_ms)
+    check_point_allowed(tx, ty)
+    click_kw = {"x": tx, "y": ty, "button": button, "clicks": clicks, "interval_ms": interval_ms}
+    if modifiers:
+        click_kw["modifiers"] = modifiers
+    return input_ctrl.mouse_click(**click_kw)
 
 
 @mcp.tool()
@@ -484,8 +728,9 @@ def desktop_mouse_click(
     ocr_index: int | None = None,
     ocr_cache_key: int | None = None,
     activate_window: bool = True,
+    modifiers: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Click mouse button at screen (x, y), window-relative (x, y with hwnd + relative=True), UIA element_index, or ocr_index."""
+    """Click mouse at (x, y), window-relative (hwnd + relative=True), element_index, or ocr_index (supports modifiers)."""
     audit_action(
         "desktop_mouse_click",
         {
@@ -497,6 +742,7 @@ def desktop_mouse_click(
             "relative": relative,
             "element_index": element_index,
             "ocr_index": ocr_index,
+            "modifiers": modifiers,
         },
     )
     return _execute_click(
@@ -511,6 +757,7 @@ def desktop_mouse_click(
         ocr_index=ocr_index,
         ocr_cache_key=ocr_cache_key,
         activate_window=activate_window,
+        modifiers=modifiers,
         dry=is_dry_run(),
     )
 
@@ -527,6 +774,8 @@ def desktop_mouse_drag(
 ) -> dict[str, Any]:
     """Drag mouse from (x1, y1) to (x2, y2)."""
     _check_hwnd_process(None)
+    check_point_allowed(x1, y1)
+    check_point_allowed(x2, y2)
     audit_action("desktop_mouse_drag", {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "button": button})
     if is_dry_run():
         return {"dry_run": True, "from": [x1, y1], "to": [x2, y2], "button": button}
@@ -566,14 +815,37 @@ def desktop_type_text(
 
 
 @mcp.tool()
-def desktop_press_hotkey(keys: list[str]) -> dict[str, Any]:
+def desktop_press_hotkey(keys: list[str], confirm_dangerous: bool = False) -> dict[str, Any]:
     """Press a key or simultaneous shortcut (e.g. ['ctrl', 'c'], ['alt', 'tab'], ['enter'])."""
     _check_hwnd_process(None)
-    audit_action("desktop_press_hotkey", {"keys": keys})
+    check_hotkey_allowed(keys, confirm_dangerous=confirm_dangerous)
+    audit_action("desktop_press_hotkey", {"keys": keys, "confirm_dangerous": confirm_dangerous})
     if is_dry_run():
         return {"dry_run": True, "keys": keys}
     pressed = input_ctrl.press_hotkey(keys)
     return {"keys": pressed}
+
+
+@mcp.tool()
+def desktop_keyboard_layout(
+    action: str = "get",
+    layout: str | None = None,
+    hwnd: int | None = None,
+) -> dict[str, Any]:
+    """Get or set Windows input keyboard layout ('en', 'ru', or KLID) for `hwnd` or foreground window."""
+    if hwnd is not None:
+        _check_hwnd_process(hwnd)
+    act = action.lower().strip()
+    if act == "get":
+        return get_keyboard_layout(hwnd=hwnd)
+    if act == "set":
+        if not layout:
+            raise ValueError("layout is required when action='set'")
+        audit_action("desktop_keyboard_layout", {"layout": layout, "hwnd": hwnd})
+        if is_dry_run():
+            return {"dry_run": True, "requested": layout, "hwnd": hwnd}
+        return set_keyboard_layout(layout=layout, hwnd=hwnd)
+    raise ValueError("action must be 'get' or 'set'")
 
 
 @mcp.tool()
@@ -589,6 +861,79 @@ def desktop_clipboard_set(text: str) -> dict[str, Any]:
     if is_dry_run():
         return {"dry_run": True, "length": len(text)}
     return input_ctrl.clipboard_set(text)
+
+
+@mcp.tool()
+def desktop_clipboard_extra(
+    action: str = "get_files",
+    image_path: str | None = None,
+    paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Manage image (CF_DIB) and file-list (CF_HDROP) clipboard content: 'set_image', 'set_files', or 'get_files'."""
+    act = action.lower().strip()
+    audit_action("desktop_clipboard_extra", {"action": act})
+    if act == "get_files":
+        return {"files": input_ctrl.clipboard_get_files()}
+    if act == "set_image":
+        if not image_path:
+            raise ValueError("image_path is required for action='set_image'")
+        if is_dry_run():
+            return {"dry_run": True, "action": act, "image_path": image_path}
+        return input_ctrl.clipboard_set_image(image_path)
+    if act == "set_files":
+        if not paths:
+            raise ValueError("paths is required for action='set_files'")
+        if is_dry_run():
+            return {"dry_run": True, "action": act, "count": len(paths)}
+        return input_ctrl.clipboard_set_files(paths)
+    raise ValueError("action must be 'get_files', 'set_image', or 'set_files'")
+
+
+@mcp.tool()
+def desktop_process_control(
+    action: str = "list",
+    name: str | None = None,
+    pid: int | None = None,
+    hwnd: int | None = None,
+) -> dict[str, Any]:
+    """Inspect Windows processes ('list'), check unresponsive windows ('is_hung'), or terminate ('kill')."""
+    act = action.lower().strip()
+    if act == "list":
+        procs = list_processes(name_contains=name)
+        return {"count": len(procs), "processes": procs[:100]}
+    if act == "is_hung":
+        if hwnd is None:
+            raise ValueError("hwnd is required for action='is_hung'")
+        _check_hwnd_process(hwnd)
+        return {"hwnd": int(hwnd), "is_hung": is_window_hung(hwnd)}
+    if act == "kill":
+        if name:
+            check_process_allowed(name)
+        audit_action("desktop_process_control", {"action": "kill", "pid": pid, "name": name})
+        if is_dry_run():
+            return {"dry_run": True, "action": "kill", "pid": pid, "name": name}
+        return terminate_process(pid=pid, name=name)
+    raise ValueError("action must be 'list', 'is_hung', or 'kill'")
+
+
+@mcp.tool()
+def desktop_safety_policy(
+    protect_chat: bool | None = None,
+    protected_hwnds: list[int] | None = None,
+    protected_regions: list[dict[str, int]] | None = None,
+    confirm_dangerous: bool | None = None,
+    clear: bool = False,
+) -> dict[str, Any]:
+    """Get or update protected regions/chat protection and dangerous hotkey confirmation guardrails."""
+    if any(v is not None for v in (protect_chat, protected_hwnds, protected_regions, confirm_dangerous)) or clear:
+        return configure_safety_policy(
+            protect_chat=protect_chat,
+            protected_hwnds=protected_hwnds,
+            protected_regions=protected_regions,
+            confirm_dangerous=confirm_dangerous,
+            clear=clear,
+        )
+    return get_safety_policy()
 
 
 @mcp.tool()
@@ -650,6 +995,498 @@ def desktop_open_url(url: str, app: str = "chrome") -> dict[str, Any]:
     return {"opened": True, "url": clean, "app": app}
 
 
+def _evaluate_step_condition(step: dict[str, Any], monitor_id: int) -> tuple[bool, str | None]:
+    """Evaluate optional `if_*` step guards (`if_text_exists`, `if_text_missing`, `if_window_exists`, `if_window_missing`)."""
+    if "if_window_exists" in step:
+        sub = str(step["if_window_exists"])
+        if not uia.list_windows(only_visible=True, title_contains=sub):
+            return False, f"if_window_exists({sub!r})=False"
+    if "if_window_missing" in step:
+        sub = str(step["if_window_missing"])
+        if uia.list_windows(only_visible=True, title_contains=sub):
+            return False, f"if_window_missing({sub!r})=False"
+
+    hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+    if "if_text_exists" in step:
+        txt = str(step["if_text_exists"])
+        try:
+            ocr.find_text_center(
+                text=txt,
+                hwnd=hwnd_opt,
+                monitor_id=int(step.get("monitor_id", monitor_id)),
+                region=step.get("region"),
+                capture_occluded=bool(step.get("capture_occluded", False)),
+            )
+        except LookupError:
+            return False, f"if_text_exists({txt!r})=False"
+    if "if_text_missing" in step:
+        txt = str(step["if_text_missing"])
+        try:
+            ocr.find_text_center(
+                text=txt,
+                hwnd=hwnd_opt,
+                monitor_id=int(step.get("monitor_id", monitor_id)),
+                region=step.get("region"),
+                capture_occluded=bool(step.get("capture_occluded", False)),
+            )
+            return False, f"if_text_missing({txt!r})=False"
+        except LookupError:
+            pass
+    return True, None
+
+
+def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bool) -> Any:
+    """Dispatch a single step inside `desktop_batch` cleanly."""
+    if act == "launch_app":
+        app_name = str(step["app"])
+        app_args = step.get("args")
+        if dry:
+            return {"dry_run": True, "app": app_name, "args": app_args}
+        return apps.launch_app(app=app_name, args=str(app_args) if app_args is not None else None)
+
+    if act == "arrange_workspace":
+        t_hwnd = int(step["target_hwnd"]) if step.get("target_hwnd") is not None else None
+        if t_hwnd is not None:
+            _check_hwnd_process(t_hwnd)
+        if dry:
+            return {"dry_run": True, "target_hwnd": t_hwnd}
+        return uia.arrange_workspace(
+            target_hwnd=t_hwnd,
+            chat_side=str(step.get("chat_side", "left")),
+            chat_ratio=float(step.get("chat_ratio", 0.30)),
+            keep_chat_topmost=bool(step.get("keep_chat_topmost", False)),
+        )
+
+    if act == "focus_window":
+        hwnd = int(step["hwnd"])
+        _check_hwnd_process(hwnd)
+        if dry:
+            return {"dry_run": True, "hwnd": hwnd}
+        return uia.focus_window(hwnd=hwnd, restore_if_minimized=bool(step.get("restore_if_minimized", True)))
+
+    if act == "window_state":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "hwnd": hwnd_opt}
+        return uia.get_window_state(
+            hwnd=hwnd_opt,
+            include_tree=bool(step.get("include_tree", True)),
+            include_ocr=bool(step.get("include_ocr", False)),
+            interactive_only=bool(step.get("interactive_only", True)),
+            max_depth=int(step.get("max_depth", 5)),
+            max_nodes=int(step.get("max_nodes", 80)),
+        )
+
+    if act == "open_url":
+        return desktop_open_url(url=str(step["url"]), app=str(step.get("app", "chrome")))
+
+    if act == "click":
+        x, y = step.get("x"), step.get("y")
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        return _execute_click(
+            x=int(x) if x is not None else None,
+            y=int(y) if y is not None else None,
+            button=str(step.get("button", "left")),
+            clicks=int(step.get("clicks", 1)),
+            interval_ms=int(step.get("interval_ms", 25)),
+            hwnd=hwnd_opt,
+            relative=bool(step.get("relative", False)),
+            element_index=int(step["element_index"]) if step.get("element_index") is not None else None,
+            ocr_index=int(step["ocr_index"]) if step.get("ocr_index") is not None else None,
+            ocr_cache_key=int(step["ocr_cache_key"]) if step.get("ocr_cache_key") is not None else None,
+            activate_window=bool(step.get("activate_window", True)),
+            modifiers=[str(m) for m in step["modifiers"]] if step.get("modifiers") else None,
+            dry=dry,
+        )
+
+    if act == "click_text":
+        target_text = str(step["text"])
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "text": target_text, "hwnd": hwnd_opt}
+        found_pt = ocr.find_text_center(
+            text=target_text,
+            hwnd=hwnd_opt,
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=step.get("region"),
+            language=step.get("language"),
+            match_case=bool(step.get("match_case", False)),
+            index=int(step.get("index", 0)),
+            capture_occluded=bool(step.get("capture_occluded", False)),
+        )
+        check_point_allowed(found_pt["x"], found_pt["y"])
+        if hwnd_opt is not None and bool(step.get("activate_window", True)):
+            uia.focus_window(hwnd_opt)
+        clicked = input_ctrl.mouse_click(
+            x=found_pt["x"],
+            y=found_pt["y"],
+            button=str(step.get("button", "left")),
+            clicks=int(step.get("clicks", 1)),
+            interval_ms=int(step.get("interval_ms", 25)),
+            modifiers=[str(m) for m in step["modifiers"]] if step.get("modifiers") else None,
+        )
+        return {**found_pt, **clicked}
+
+    if act == "click_image":
+        tpl = str(step["template_path"])
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "template_path": tpl, "hwnd": hwnd_opt}
+        res_img = screen.find_image(
+            template_path=tpl,
+            hwnd=hwnd_opt,
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=step.get("region"),
+            threshold=float(step.get("threshold", 0.88)),
+            max_results=1,
+            grayscale=bool(step.get("grayscale", True)),
+            capture_occluded=bool(step.get("capture_occluded", False)),
+        )
+        if not res_img["found"]:
+            raise LookupError(f"Template image {tpl!r} not found above threshold={step.get('threshold', 0.88)}")
+        hit = res_img["best"]
+        check_point_allowed(hit["x"], hit["y"])
+        if hwnd_opt is not None and bool(step.get("activate_window", True)):
+            uia.focus_window(hwnd_opt)
+        clicked = input_ctrl.mouse_click(
+            x=hit["x"],
+            y=hit["y"],
+            button=str(step.get("button", "left")),
+            clicks=int(step.get("clicks", 1)),
+            interval_ms=int(step.get("interval_ms", 25)),
+            modifiers=[str(m) for m in step["modifiers"]] if step.get("modifiers") else None,
+        )
+        return {**hit, **clicked}
+
+    if act in {"hover", "mouse_down", "mouse_up"}:
+        _check_hwnd_process(None)
+        x = int(step["x"]) if step.get("x") is not None else None
+        y = int(step["y"]) if step.get("y") is not None else None
+        check_point_allowed(x, y)
+        sub_act = "hover" if act == "hover" else ("down" if act == "mouse_down" else "up")
+        if dry:
+            return {"dry_run": True, "action": sub_act, "x": x, "y": y}
+        return input_ctrl.mouse_button_action(
+            action=sub_act, x=x, y=y, button=str(step.get("button", "left"))
+        )
+
+    if act == "move":
+        x, y = int(step["x"]), int(step["y"])
+        if dry:
+            return {"dry_run": True, "x": x, "y": y}
+        nx, ny = input_ctrl.mouse_move(x, y)
+        return {"x": nx, "y": ny}
+
+    if act == "drag":
+        _check_hwnd_process(None)
+        x1, y1, x2, y2 = int(step["x1"]), int(step["y1"]), int(step["x2"]), int(step["y2"])
+        check_point_allowed(x1, y1)
+        check_point_allowed(x2, y2)
+        if dry:
+            return {"dry_run": True, "from": [x1, y1], "to": [x2, y2]}
+        return input_ctrl.mouse_drag(
+            x1=x1,
+            y1=y1,
+            x2=x2,
+            y2=y2,
+            button=str(step.get("button", "left")),
+            steps=int(step.get("steps", 8)),
+            duration_ms=int(step.get("duration_ms", 100)),
+        )
+
+    if act == "scroll":
+        _check_hwnd_process(None)
+        if dry:
+            return {"dry_run": True, "clicks": int(step["clicks"])}
+        x, y = step.get("x"), step.get("y")
+        return input_ctrl.mouse_scroll(
+            clicks=int(step["clicks"]),
+            x=int(x) if x is not None else None,
+            y=int(y) if y is not None else None,
+            horizontal=bool(step.get("horizontal", False)),
+        )
+
+    if act == "type":
+        _check_hwnd_process(None)
+        text = str(step["text"])
+        press_enter = bool(step.get("press_enter", False))
+        paste_mode = bool(step.get("paste", False))
+        if dry:
+            return {"dry_run": True, "typed_chars": len(text), "pressed_enter": press_enter, "paste": paste_mode}
+        return input_ctrl.type_text(
+            text=text,
+            interval_ms=int(step.get("interval_ms", 0)),
+            press_enter=press_enter,
+            paste=paste_mode,
+        )
+
+    if act == "hotkey":
+        _check_hwnd_process(None)
+        keys = [str(k) for k in step["keys"]]
+        check_hotkey_allowed(keys, confirm_dangerous=bool(step.get("confirm_dangerous", False)))
+        if dry:
+            return {"dry_run": True, "keys": keys}
+        return {"keys": input_ctrl.press_hotkey(keys)}
+
+    if act == "set_keyboard_layout":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        _check_hwnd_process(hwnd_opt)
+        layout = str(step["layout"])
+        if dry:
+            return {"dry_run": True, "layout": layout, "hwnd": hwnd_opt}
+        return set_keyboard_layout(layout=layout, hwnd=hwnd_opt)
+
+    if act == "uia_invoke":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        _check_hwnd_process(hwnd_opt)
+        elem_idx = int(step["element_index"]) if step.get("element_index") is not None else None
+        if dry:
+            return {"dry_run": True, "name": step.get("name"), "element_index": elem_idx}
+        return uia.uia_invoke(
+            hwnd=hwnd_opt,
+            name=step.get("name"),
+            control_type=step.get("control_type"),
+            automation_id=step.get("automation_id"),
+            index=int(step.get("index", 0)),
+            element_index=elem_idx,
+            fallback_click=bool(step.get("fallback_click", True)),
+        )
+
+    if act == "uia_set_value":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "value_len": len(str(step["value"]))}
+        return uia.uia_set_value(
+            value=str(step["value"]),
+            hwnd=hwnd_opt,
+            name=step.get("name"),
+            control_type=step.get("control_type"),
+            automation_id=step.get("automation_id"),
+            index=int(step.get("index", 0)),
+        )
+
+    if act == "uia_set_by_index":
+        hwnd = int(step["hwnd"])
+        _check_hwnd_process(hwnd)
+        elem_idx = int(step["element_index"])
+        val = str(step["value"])
+        if dry:
+            return {"dry_run": True, "hwnd": hwnd, "element_index": elem_idx, "value_len": len(val)}
+        return uia.set_value_by_index(hwnd=hwnd, element_index=elem_idx, value=val)
+
+    if act == "uia_read":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "hwnd": hwnd_opt, "element_index": step.get("element_index")}
+        return uia.uia_read_control(
+            hwnd=hwnd_opt,
+            element_index=int(step["element_index"]) if step.get("element_index") is not None else None,
+            name=step.get("name"),
+            control_type=step.get("control_type"),
+            automation_id=step.get("automation_id"),
+            index=int(step.get("index", 0)),
+            max_children=int(step.get("max_children", 40)),
+        )
+
+    if act == "uia_scroll":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "hwnd": hwnd_opt, "direction": step.get("direction", "down")}
+        return uia.uia_scroll_control(
+            hwnd=hwnd_opt,
+            element_index=int(step["element_index"]) if step.get("element_index") is not None else None,
+            name=step.get("name"),
+            control_type=step.get("control_type"),
+            automation_id=step.get("automation_id"),
+            index=int(step.get("index", 0)),
+            direction=str(step.get("direction", "down")),
+            amount=str(step.get("amount", "page")),
+            count=int(step.get("count", 1)),
+            scroll_into_view=bool(step.get("scroll_into_view", False)),
+        )
+
+    if act == "wait":
+        ms = max(0, min(int(step.get("ms", 200)), 10000))
+        if not dry:
+            time.sleep(ms / 1000.0)
+        return {"waited_ms": ms}
+
+    if act == "wait_stable":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "stable": True, "hwnd": hwnd_opt}
+        return screen.wait_until_stable(
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=step.get("region"),
+            hwnd=hwnd_opt,
+            timeout_ms=int(step.get("timeout_ms", 5000)),
+            stable_ms=int(step.get("stable_ms", 350)),
+            poll_ms=int(step.get("poll_ms", 100)),
+            require_change=bool(step.get("require_change", True)),
+            noise_threshold=float(step.get("noise_threshold", 0.004)),
+        )
+
+    if act in {"wait_window", "wait_window_closed"}:
+        title_sub = str(step["title_contains"])
+        timeout_s = max(0.1, min(int(step.get("timeout_ms", 5000)), 15000) / 1000.0)
+        if dry:
+            return {"dry_run": True, "title_contains": title_sub}
+        want_open = act == "wait_window"
+        deadline = time.perf_counter() + timeout_s
+        found: list[dict[str, Any]] = []
+        while time.perf_counter() < deadline:
+            found = uia.list_windows(only_visible=True, title_contains=title_sub)
+            if (want_open and found) or (not want_open and not found):
+                break
+            time.sleep(0.05)
+        return (
+            {"found": bool(found), "windows": found[:3]}
+            if want_open
+            else {"closed": not bool(found), "remaining": len(found)}
+        )
+
+    if act in {"wait_text", "wait_text_gone"}:
+        target_text = str(step["text"])
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "text": target_text, "hwnd": hwnd_opt}
+        fn = ocr.wait_for_text if act == "wait_text" else ocr.wait_for_text_gone
+        return fn(
+            text=target_text,
+            hwnd=hwnd_opt,
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=step.get("region"),
+            timeout_ms=int(step.get("timeout_ms", 8000)),
+            poll_ms=int(step.get("poll_ms", 250)),
+            match_case=bool(step.get("match_case", False)),
+            capture_occluded=bool(step.get("capture_occluded", False)),
+        )
+
+    if act == "wait_image":
+        tpl = str(step["template_path"])
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "template_path": tpl, "hwnd": hwnd_opt}
+        return screen.wait_for_image(
+            template_path=tpl,
+            hwnd=hwnd_opt,
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=step.get("region"),
+            threshold=float(step.get("threshold", 0.88)),
+            timeout_ms=int(step.get("timeout_ms", 8000)),
+            poll_ms=int(step.get("poll_ms", 200)),
+            grayscale=bool(step.get("grayscale", True)),
+            capture_occluded=bool(step.get("capture_occluded", False)),
+        )
+
+    if act == "wait_cursor_idle":
+        if dry:
+            return {"dry_run": True, "idle": True}
+        return screen.wait_cursor_idle(
+            timeout_ms=int(step.get("timeout_ms", 10000)),
+            stable_ms=int(step.get("stable_ms", 200)),
+            poll_ms=int(step.get("poll_ms", 80)),
+        )
+
+    if act == "wait_pixel":
+        x, y = int(step["x"]), int(step["y"])
+        if dry:
+            return {"dry_run": True, "x": x, "y": y}
+        rgb = step.get("rgb")
+        target_rgb = (int(rgb[0]), int(rgb[1]), int(rgb[2])) if isinstance(rgb, list | tuple) and len(rgb) == 3 else None
+        return screen.wait_pixel_color(
+            x=x,
+            y=y,
+            target_rgb=target_rgb,
+            tolerance=int(step.get("tolerance", 12)),
+            wait_for_change=bool(step.get("wait_for_change", target_rgb is None)),
+            timeout_ms=int(step.get("timeout_ms", 5000)),
+            poll_ms=int(step.get("poll_ms", 80)),
+        )
+
+    if act == "wait_dialog":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "hwnd": hwnd_opt}
+        return uia.wait_dialog(
+            hwnd=hwnd_opt,
+            pid=int(step["pid"]) if step.get("pid") is not None else None,
+            title_contains=step.get("title_contains"),
+            timeout_ms=int(step.get("timeout_ms", 5000)),
+            poll_ms=int(step.get("poll_ms", 100)),
+        )
+
+    if act == "ocr":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "hwnd": hwnd_opt}
+        return ocr.ocr_screen(
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=step.get("region"),
+            hwnd=hwnd_opt,
+            language=step.get("language"),
+            include_words=bool(step.get("include_words", False)),
+            compact=bool(step.get("compact", True)),
+            capture_occluded=bool(step.get("capture_occluded", False)),
+            diff_from_previous=bool(step.get("diff_from_previous", False)),
+        )
+
+    if act == "ocr_near":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "anchor_text": step.get("anchor_text"), "hwnd": hwnd_opt}
+        return ocr.ocr_near(
+            anchor_text=step.get("anchor_text"),
+            x=int(step["x"]) if step.get("x") is not None else None,
+            y=int(step["y"]) if step.get("y") is not None else None,
+            radius_x=int(step.get("radius_x", 350)),
+            radius_y=int(step.get("radius_y", 200)),
+            hwnd=hwnd_opt,
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            language=step.get("language"),
+            compact=bool(step.get("compact", True)),
+            capture_occluded=bool(step.get("capture_occluded", False)),
+        )
+
+    raise ValueError(f"Unsupported batch action: {act!r}")
+
+
+_NO_DELAY_BATCH_ACTS = {
+    "wait",
+    "wait_stable",
+    "wait_window",
+    "wait_window_closed",
+    "wait_text",
+    "wait_text_gone",
+    "wait_image",
+    "wait_cursor_idle",
+    "wait_pixel",
+    "wait_dialog",
+    "ocr",
+    "ocr_near",
+    "window_state",
+    "uia_read",
+}
+
+
 @mcp.tool()
 def desktop_batch(
     actions: list[dict[str, Any]],
@@ -663,29 +1500,14 @@ def desktop_batch(
     save_path: str | None = None,
     return_image: bool = True,
 ) -> list[TextContent | ImageContent]:
-    """Execute multiple desktop actions in a single MCP call to eliminate round-trip latency.
+    """Execute multiple desktop actions in a single MCP call with conditions, retries, diffs, and per-step timing.
 
-    Each item in `actions` must include `"action"`:
-    - `{"action": "launch_app", "app": "AutoCAD", "args": "..."}`
-    - `{"action": "arrange_workspace", "target_hwnd": 12345, "chat_side": "left", "chat_ratio": 0.30}`
-    - `{"action": "focus_window", "hwnd": 12345, "restore_if_minimized": true}`
-    - `{"action": "window_state", "hwnd": 12345, "include_tree": true, "include_ocr": false}`
-    - `{"action": "open_url", "url": "https://...", "app": "chrome"}`
-    - `{"action": "click", "x": 100, "y": 200, "button": "left", "clicks": 1, "hwnd": 12345, "relative": false, "element_index": 0, "ocr_index": 0}`
-    - `{"action": "click_text", "text": "Submit", "hwnd": 12345, "button": "left", "clicks": 1, "capture_occluded": false}`
-    - `{"action": "move", "x": 100, "y": 200}`
-    - `{"action": "drag", "x1": 10, "y1": 10, "x2": 200, "y2": 200}`
-    - `{"action": "scroll", "clicks": -4, "x": 500, "y": 500, "horizontal": false}`
-    - `{"action": "type", "text": "hello", "interval_ms": 0, "press_enter": false, "paste": false}`
-    - `{"action": "hotkey", "keys": ["ctrl", "a"]}`
-    - `{"action": "uia_invoke", "hwnd": 12345, "name": "OK"}`
-    - `{"action": "uia_set_value", "hwnd": 12345, "automation_id": "1001", "value": "text"}`
-    - `{"action": "uia_set_by_index", "hwnd": 12345, "element_index": 3, "value": "text"}`
-    - `{"action": "ocr", "hwnd": 12345, "compact": true, "capture_occluded": false, "include_words": false}`
-    - `{"action": "wait", "ms": 300}`
-    - `{"action": "wait_stable", "timeout_ms": 5000, "stable_ms": 350, "require_change": true}`
-    - `{"action": "wait_window", "title_contains": "Chrome", "timeout_ms": 5000}`
-    - `{"action": "wait_text", "text": "Ready", "hwnd": 12345, "timeout_ms": 8000}`
+    Supported `"action"` values:
+    - Apps & Windows: `launch_app`, `arrange_workspace`, `focus_window`, `window_state`, `open_url`, `wait_dialog`
+    - Mouse & Keyboard: `click` (x/y, hwnd+relative, element_index, ocr_index, modifiers), `click_text`, `click_image`, `hover`, `mouse_down`, `mouse_up`, `move`, `drag`, `scroll`, `type` (`paste`), `hotkey`, `set_keyboard_layout`
+    - UIA & Screen/OCR: `uia_invoke` (supports `element_index`), `uia_set_value`, `uia_set_by_index`, `uia_read`, `uia_scroll`, `ocr` (`compact`, `capture_occluded`, `diff_from_previous`), `ocr_near`
+    - Waits: `wait`, `wait_stable`, `wait_window`, `wait_window_closed`, `wait_text`, `wait_text_gone`, `wait_image`, `wait_cursor_idle`, `wait_pixel`
+    - Step controls: `optional: true`, `retries: N`, `retry_delay_ms: M`, `if_text_exists`, `if_text_missing`, `if_window_exists`, `if_window_missing`
     """
     if not actions:
         raise ValueError("actions must not be empty")
@@ -700,280 +1522,51 @@ def desktop_batch(
         if not act:
             raise ValueError(f"Step {idx} is missing 'action'")
 
-        if act == "launch_app":
-            app_name = str(step["app"])
-            app_args = step.get("args")
-            if dry:
-                res: Any = {"dry_run": True, "app": app_name, "args": app_args}
-            else:
-                res = apps.launch_app(app=app_name, args=str(app_args) if app_args is not None else None)
-        elif act == "arrange_workspace":
-            t_hwnd = int(step["target_hwnd"]) if step.get("target_hwnd") is not None else None
-            if t_hwnd is not None:
-                _check_hwnd_process(t_hwnd)
-            if dry:
-                res = {"dry_run": True, "target_hwnd": t_hwnd}
-            else:
-                res = uia.arrange_workspace(
-                    target_hwnd=t_hwnd,
-                    chat_side=str(step.get("chat_side", "left")),
-                    chat_ratio=float(step.get("chat_ratio", 0.30)),
-                    keep_chat_topmost=bool(step.get("keep_chat_topmost", False)),
+        t_step = time.perf_counter()
+        if not dry:
+            cond_ok, reason = _evaluate_step_condition(step, monitor_id)
+            if not cond_ok:
+                results.append(
+                    {
+                        "step": idx,
+                        "action": act,
+                        "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                        "result": {"skipped": True, "reason": reason},
+                    }
                 )
-        elif act == "focus_window":
-            hwnd = int(step["hwnd"])
-            _check_hwnd_process(hwnd)
-            if dry:
-                res = {"dry_run": True, "hwnd": hwnd}
-            else:
-                res = uia.focus_window(
-                    hwnd=hwnd,
-                    restore_if_minimized=bool(step.get("restore_if_minimized", True)),
-                )
-        elif act == "window_state":
-            hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-            _check_hwnd_process(hwnd_opt)
-            if dry:
-                res = {"dry_run": True, "hwnd": hwnd_opt}
-            else:
-                res = uia.get_window_state(
-                    hwnd=hwnd_opt,
-                    include_tree=bool(step.get("include_tree", True)),
-                    include_ocr=bool(step.get("include_ocr", False)),
-                    interactive_only=bool(step.get("interactive_only", True)),
-                    max_depth=int(step.get("max_depth", 5)),
-                    max_nodes=int(step.get("max_nodes", 80)),
-                )
-        elif act == "open_url":
-            res = desktop_open_url(
-                url=str(step["url"]),
-                app=str(step.get("app", "chrome")),
-            )
-        elif act == "click":
-            x = step.get("x")
-            y = step.get("y")
-            hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-            elem_idx = int(step["element_index"]) if step.get("element_index") is not None else None
-            ocr_idx = int(step["ocr_index"]) if step.get("ocr_index") is not None else None
-            ocr_key = int(step["ocr_cache_key"]) if step.get("ocr_cache_key") is not None else None
-            res = _execute_click(
-                x=int(x) if x is not None else None,
-                y=int(y) if y is not None else None,
-                button=str(step.get("button", "left")),
-                clicks=int(step.get("clicks", 1)),
-                interval_ms=int(step.get("interval_ms", 25)),
-                hwnd=hwnd_opt,
-                relative=bool(step.get("relative", False)),
-                element_index=elem_idx,
-                ocr_index=ocr_idx,
-                ocr_cache_key=ocr_key,
-                activate_window=bool(step.get("activate_window", True)),
-                dry=dry,
-            )
-        elif act == "click_text":
-            target_text = str(step["text"])
-            hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-            if hwnd_opt is not None:
-                _check_hwnd_process(hwnd_opt)
-            else:
-                _check_hwnd_process(None)
-            if dry:
-                res = {"dry_run": True, "text": target_text, "hwnd": hwnd_opt}
-            else:
-                found_pt = ocr.find_text_center(
-                    text=target_text,
-                    hwnd=hwnd_opt,
-                    monitor_id=int(step.get("monitor_id", monitor_id)),
-                    region=step.get("region"),
-                    language=step.get("language"),
-                    match_case=bool(step.get("match_case", False)),
-                    index=int(step.get("index", 0)),
-                    capture_occluded=bool(step.get("capture_occluded", False)),
-                )
-                if hwnd_opt is not None and bool(step.get("activate_window", True)):
-                    uia.focus_window(hwnd_opt)
-                clicked = input_ctrl.mouse_click(
-                    x=found_pt["x"],
-                    y=found_pt["y"],
-                    button=str(step.get("button", "left")),
-                    clicks=int(step.get("clicks", 1)),
-                    interval_ms=int(step.get("interval_ms", 25)),
-                )
-                res = {**found_pt, **clicked}
-        elif act == "move":
-            x, y = int(step["x"]), int(step["y"])
-            if dry:
-                res = {"dry_run": True, "x": x, "y": y}
-            else:
-                nx, ny = input_ctrl.mouse_move(x, y)
-                res = {"x": nx, "y": ny}
-        elif act == "drag":
-            _check_hwnd_process(None)
-            if dry:
-                res = {"dry_run": True, "from": [step["x1"], step["y1"]], "to": [step["x2"], step["y2"]]}
-            else:
-                res = input_ctrl.mouse_drag(
-                    x1=int(step["x1"]),
-                    y1=int(step["y1"]),
-                    x2=int(step["x2"]),
-                    y2=int(step["y2"]),
-                    button=str(step.get("button", "left")),
-                    steps=int(step.get("steps", 8)),
-                    duration_ms=int(step.get("duration_ms", 100)),
-                )
-        elif act == "scroll":
-            _check_hwnd_process(None)
-            if dry:
-                res = {"dry_run": True, "clicks": int(step["clicks"])}
-            else:
-                x = step.get("x")
-                y = step.get("y")
-                res = input_ctrl.mouse_scroll(
-                    clicks=int(step["clicks"]),
-                    x=int(x) if x is not None else None,
-                    y=int(y) if y is not None else None,
-                    horizontal=bool(step.get("horizontal", False)),
-                )
-        elif act == "type":
-            _check_hwnd_process(None)
-            text = str(step["text"])
-            press_enter = bool(step.get("press_enter", False))
-            paste_mode = bool(step.get("paste", False))
-            if dry:
-                res = {"dry_run": True, "typed_chars": len(text), "pressed_enter": press_enter, "paste": paste_mode}
-            else:
-                res = input_ctrl.type_text(
-                    text=text,
-                    interval_ms=int(step.get("interval_ms", 0)),
-                    press_enter=press_enter,
-                    paste=paste_mode,
-                )
-        elif act == "hotkey":
-            _check_hwnd_process(None)
-            keys = [str(k) for k in step["keys"]]
-            if dry:
-                res = {"dry_run": True, "keys": keys}
-            else:
-                res = {"keys": input_ctrl.press_hotkey(keys)}
-        elif act == "uia_invoke":
-            hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-            _check_hwnd_process(hwnd_opt)
-            if dry:
-                res = {"dry_run": True, "name": step.get("name"), "automation_id": step.get("automation_id")}
-            else:
-                res = uia.uia_invoke(
-                    hwnd=hwnd_opt,
-                    name=step.get("name"),
-                    control_type=step.get("control_type"),
-                    automation_id=step.get("automation_id"),
-                    index=int(step.get("index", 0)),
-                )
-        elif act == "uia_set_value":
-            hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-            _check_hwnd_process(hwnd_opt)
-            if dry:
-                res = {"dry_run": True, "value_len": len(str(step["value"]))}
-            else:
-                res = uia.uia_set_value(
-                    value=str(step["value"]),
-                    hwnd=hwnd_opt,
-                    name=step.get("name"),
-                    control_type=step.get("control_type"),
-                    automation_id=step.get("automation_id"),
-                    index=int(step.get("index", 0)),
-                )
-        elif act == "uia_set_by_index":
-            hwnd = int(step["hwnd"])
-            _check_hwnd_process(hwnd)
-            elem_idx = int(step["element_index"])
-            val = str(step["value"])
-            if dry:
-                res = {"dry_run": True, "hwnd": hwnd, "element_index": elem_idx, "value_len": len(val)}
-            else:
-                res = uia.set_value_by_index(hwnd=hwnd, element_index=elem_idx, value=val)
-        elif act == "wait":
-            ms = max(0, min(int(step.get("ms", 200)), 10000))
-            if not dry:
-                time.sleep(ms / 1000.0)
-            res = {"waited_ms": ms}
-        elif act == "wait_stable":
-            hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-            if hwnd_opt is not None:
-                _check_hwnd_process(hwnd_opt)
-            if dry:
-                res = {"dry_run": True, "stable": True, "hwnd": hwnd_opt}
-            else:
-                res = screen.wait_until_stable(
-                    monitor_id=int(step.get("monitor_id", monitor_id)),
-                    region=step.get("region"),
-                    hwnd=hwnd_opt,
-                    timeout_ms=int(step.get("timeout_ms", 5000)),
-                    stable_ms=int(step.get("stable_ms", 350)),
-                    poll_ms=int(step.get("poll_ms", 100)),
-                    require_change=bool(step.get("require_change", True)),
-                    noise_threshold=float(step.get("noise_threshold", 0.004)),
-                )
-        elif act == "wait_window":
-            title_sub = str(step["title_contains"])
-            timeout_s = max(0.1, min(int(step.get("timeout_ms", 5000)), 15000) / 1000.0)
-            if dry:
-                res = {"dry_run": True, "title_contains": title_sub}
-            else:
-                deadline = time.perf_counter() + timeout_s
-                found: list[dict[str, Any]] = []
-                while time.perf_counter() < deadline:
-                    found = uia.list_windows(only_visible=True, title_contains=title_sub)
-                    if found:
-                        break
-                    time.sleep(0.05)
-                res = {"found": bool(found), "windows": found[:3]}
-        elif act == "wait_text":
-            target_text = str(step["text"])
-            hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-            if hwnd_opt is not None:
-                _check_hwnd_process(hwnd_opt)
-            if dry:
-                res = {"dry_run": True, "text": target_text, "hwnd": hwnd_opt}
-            else:
-                res = ocr.wait_for_text(
-                    text=target_text,
-                    hwnd=hwnd_opt,
-                    monitor_id=int(step.get("monitor_id", monitor_id)),
-                    region=step.get("region"),
-                    timeout_ms=int(step.get("timeout_ms", 8000)),
-                    poll_ms=int(step.get("poll_ms", 250)),
-                    match_case=bool(step.get("match_case", False)),
-                    capture_occluded=bool(step.get("capture_occluded", False)),
-                )
-        elif act == "ocr":
-            hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-            if hwnd_opt is not None:
-                _check_hwnd_process(hwnd_opt)
-            if dry:
-                res = {"dry_run": True, "hwnd": hwnd_opt}
-            else:
-                res = ocr.ocr_screen(
-                    monitor_id=int(step.get("monitor_id", monitor_id)),
-                    region=step.get("region"),
-                    hwnd=hwnd_opt,
-                    language=step.get("language"),
-                    include_words=bool(step.get("include_words", False)),
-                    compact=bool(step.get("compact", True)),
-                    capture_occluded=bool(step.get("capture_occluded", False)),
-                )
-        else:
-            raise ValueError(f"Unsupported batch action at step {idx}: {act!r}")
+                continue
 
-        delay_ms = int(
-            step.get(
-                "delay_ms",
-                5 if act not in {"wait", "wait_stable", "wait_window", "wait_text", "ocr", "window_state"} else 0,
-            )
-        )
+        optional = bool(step.get("optional", False))
+        retries = max(0, min(int(step.get("retries", 0)), 5))
+        retry_delay_s = max(0.05, min(int(step.get("retry_delay_ms", 200)), 2000) / 1000.0)
+
+        attempt = 0
+        while True:
+            try:
+                res = _execute_batch_step(act, step, monitor_id=monitor_id, dry=dry)
+                break
+            except Exception as exc:
+                if not dry and attempt < retries:
+                    attempt += 1
+                    time.sleep(retry_delay_s)
+                    continue
+                if optional:
+                    res = {"skipped": True, "error": str(exc), "attempts": attempt + 1}
+                    break
+                raise
+
+        delay_ms = int(step.get("delay_ms", 5 if act not in _NO_DELAY_BATCH_ACTS else 0))
         if delay_ms > 0 and not dry:
             time.sleep(min(delay_ms, 2000) / 1000.0)
 
-        results.append({"step": idx, "action": act, "result": res})
+        results.append(
+            {
+                "step": idx,
+                "action": act,
+                "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                "result": res,
+            }
+        )
 
     audit_action("desktop_batch", {"steps": len(results), "capture_after": capture_after})
     payload: dict[str, Any] = {"steps_executed": len(results), "results": results}

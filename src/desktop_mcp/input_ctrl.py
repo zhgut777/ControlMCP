@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import io
+from pathlib import Path
 import time
 from typing import Iterable
 
@@ -27,9 +29,12 @@ from .winapi import (
     MOUSEEVENTF_WHEEL,
     MOUSEINPUT,
     ensure_dpi_aware,
+    get_clipboard_files,
     get_clipboard_text,
     get_cursor_pos,
     get_virtual_screen_bounds,
+    set_clipboard_dib,
+    set_clipboard_files,
     set_clipboard_text,
     user32,
 )
@@ -178,14 +183,29 @@ def mouse_move(x: int, y: int) -> tuple[int, int]:
     return get_cursor_pos()
 
 
+def _send_modifier_events(modifiers: Iterable[str], key_up: bool) -> list[str]:
+    mod_list = [str(m).strip() for m in modifiers if str(m).strip()]
+    events: list[INPUT] = []
+    ordered = reversed(mod_list) if key_up else mod_list
+    for name in ordered:
+        vk = resolve_vk(name)
+        ext = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0
+        flags = ext | (KEYEVENTF_KEYUP if key_up else 0)
+        events.append(_key_event(vk=vk, flags=flags))
+    if events:
+        _send_inputs(events)
+    return mod_list
+
+
 def mouse_click(
     x: int | None = None,
     y: int | None = None,
     button: str = "left",
     clicks: int = 1,
     interval_ms: int = 50,
+    modifiers: list[str] | None = None,
 ) -> dict[str, object]:
-    """Move (if x, y given) and click the mouse button."""
+    """Move (if x, y given) and click the mouse button, optionally holding modifier keys."""
     ensure_dpi_aware()
     btn = button.lower().strip()
     if btn not in BUTTON_FLAGS:
@@ -198,13 +218,56 @@ def mouse_click(
         mouse_move(int(x), int(y))
         time.sleep(0.004)
 
-    for i in range(clicks):
-        _send_inputs([_mouse_event(0, 0, down_flag), _mouse_event(0, 0, up_flag)])
-        if i + 1 < clicks and interval_ms > 0:
-            time.sleep(interval_ms / 1000.0)
+    held: list[str] = []
+    if modifiers:
+        held = _send_modifier_events(modifiers, key_up=False)
+        time.sleep(0.004)
+
+    try:
+        for i in range(clicks):
+            _send_inputs([_mouse_event(0, 0, down_flag), _mouse_event(0, 0, up_flag)])
+            if i + 1 < clicks and interval_ms > 0:
+                time.sleep(interval_ms / 1000.0)
+    finally:
+        if held:
+            _send_modifier_events(held, key_up=True)
 
     cx, cy = get_cursor_pos()
-    return {"x": cx, "y": cy, "button": btn, "clicks": clicks}
+    res: dict[str, object] = {"x": cx, "y": cy, "button": btn, "clicks": clicks}
+    if held:
+        res["modifiers"] = held
+    return res
+
+
+def mouse_button_action(
+    action: str,
+    x: int | None = None,
+    y: int | None = None,
+    button: str = "left",
+) -> dict[str, object]:
+    """Perform fine-grained pointer actions: 'hover', 'down', or 'up'."""
+    ensure_dpi_aware()
+    act = action.lower().strip()
+    btn = button.lower().strip()
+    if btn not in BUTTON_FLAGS:
+        raise ValueError("button must be 'left', 'right', or 'middle'")
+
+    if x is not None and y is not None:
+        mouse_move(int(x), int(y))
+        time.sleep(0.004)
+
+    down_flag, up_flag = BUTTON_FLAGS[btn]
+    if act == "hover":
+        pass
+    elif act == "down":
+        _send_inputs([_mouse_event(0, 0, down_flag)])
+    elif act == "up":
+        _send_inputs([_mouse_event(0, 0, up_flag)])
+    else:
+        raise ValueError("action must be 'hover', 'down', or 'up'")
+
+    cx, cy = get_cursor_pos()
+    return {"action": act, "button": btn, "x": cx, "y": cy}
 
 
 def mouse_drag(
@@ -374,3 +437,31 @@ def clipboard_set(text: str) -> dict[str, int]:
     """Set text on the Windows clipboard."""
     set_clipboard_text(text)
     return {"length": len(text)}
+
+
+def clipboard_set_image(image_path: str) -> dict[str, object]:
+    """Load an image file (PNG/JPEG/BMP/WEBP) and put it on the Windows clipboard as CF_DIB."""
+    from PIL import Image
+
+    src = Path(image_path).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Image file not found: {src}")
+    with Image.open(src) as img:
+        rgb = img.convert("RGB")
+        buf = io.BytesIO()
+        rgb.save(buf, format="BMP")
+        w, h = rgb.size
+    dib = buf.getvalue()[14:]  # Strip 14-byte BITMAPFILEHEADER for CF_DIB
+    set_clipboard_dib(dib)
+    return {"image_path": str(src), "width": w, "height": h, "bytes": len(dib)}
+
+
+def clipboard_set_files(paths: list[str]) -> dict[str, object]:
+    """Copy a list of file/folder paths onto the Windows clipboard (CF_HDROP)."""
+    resolved = set_clipboard_files(paths)
+    return {"files": resolved, "count": len(resolved)}
+
+
+def clipboard_get_files() -> list[str]:
+    """Read file/folder paths from the Windows clipboard (CF_HDROP)."""
+    return get_clipboard_files()
