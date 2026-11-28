@@ -1,0 +1,27 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments & caches
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Logs, temporary captures & IDE
+*.log
+*.tmp
+*.webp
+*.png
+*.jpg
+*.jpeg
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

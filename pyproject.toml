@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "desktop-mcp"
+version = "0.1.0"
+description = "Windows desktop screen reading and full input control MCP server"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.2.0",
+    "mss>=9.0.0",
+    "pillow>=10.0.0",
+    "uiautomation>=2.0.18",
+    "winrt-runtime>=4.0.0",
+    "winrt-Windows.Foundation.Collections>=4.0.0",
+    "winrt-Windows.Globalization>=4.0.0",
+    "winrt-Windows.Graphics.Imaging>=4.0.0",
+    "winrt-Windows.Media.Ocr>=4.0.0",
+    "winrt-Windows.Storage.Streams>=4.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+desktop-mcp = "desktop_mcp.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
