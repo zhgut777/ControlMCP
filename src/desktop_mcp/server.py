@@ -11,7 +11,7 @@ from typing import Any
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import ImageContent, TextContent
 
-from . import apps, input_ctrl, ocr, screen, uia
+from . import apps, input_ctrl, ocr, overlay, screen, uia
 from .safety import (
     audit_action,
     check_hotkey_allowed,
@@ -42,11 +42,11 @@ Windows desktop screen reading and full control server.
 Recommended fast & chat-safe workflow:
 1. Launch or discover installed/running apps directly via `desktop_list_apps` / `desktop_launch_app` (or `"launch_app"` in `desktop_batch`) without Win+R menus.
 2. Before interacting with a full-screen window, call `desktop_arrange_workspace` (or `"arrange_workspace"` inside `desktop_batch`) so the Antigravity chat stays visible side-by-side without overlapping the target window. Use `desktop_safety_policy(protect_chat=True)` to forbid accidental clicks on Antigravity.
-3. Prefer `desktop_window_state` (returns `focused_element`, compact indexed UIA tree `[idx]`, and optional OCR), `desktop_ocr` (`compact=True` or `diff_from_previous=True`), or `desktop_ocr_near` BEFORE taking screenshots. You can pass `element_index`, `ocr_index`, or window-relative `(x, y)` with `hwnd` directly to `desktop_mouse_click` or `desktop_batch`.
-4. For icon toolbars or non-text controls, use `desktop_find_image` / `"click_image"`. Use `desktop_uia_read`, `desktop_uia_invoke`, `desktop_uia_scroll`, and `desktop_wait_dialog` for native controls/dialogs without moving the mouse.
-5. Use `desktop_batch` with conditional steps (`if_text_exists`, `if_window_exists`, `optional`, `retries`) and waits (`wait_stable`, `wait_text`, `wait_text_gone`, `wait_window_closed`, `wait_cursor_idle`, `wait_pixel`, `wait_dialog`) to run multi-step workflows in ONE call with per-step `elapsed_ms`.
-6. Use `capture_occluded=True` (Windows.Graphics.Capture + PrintWindow fallback) when reading or screenshotting an obscured or GPU-rendered window.
-7. When a visual screenshot is needed, pass `grid=True` and `return_image=False` with `save_path` so a fast `flash`/`flash_lite` subagent can inspect it without bloating main context. All mouse coordinates are physical virtual-desktop pixels unless `hwnd` + `relative=True` is passed.
+3. Active control automatically shows a non-blocking click-through screen overlay (hidden from OCR/screenshots via `WDA_EXCLUDEFROMCAPTURE`). The user can press physical `ESC` at any moment to abort immediately; use `desktop_overlay(action='start'|'stop'|'reset'|'status')` to manage session mode or clear an `ESC` abort latch.
+4. Prefer `desktop_window_state` (returns `focused_element`, compact indexed UIA tree `[idx]`, and optional OCR), `desktop_ocr` (`compact=True` or `diff_from_previous=True`), or `desktop_ocr_near` BEFORE taking screenshots. You can pass `element_index`, `ocr_index`, or window-relative `(x, y)` with `hwnd` directly to `desktop_mouse_click` or `desktop_batch`.
+5. For icon toolbars or non-text controls, use `desktop_find_image` / `"click_image"`. Use `desktop_uia_read`, `desktop_uia_invoke`, `desktop_uia_scroll`, and `desktop_wait_dialog` for native controls/dialogs without moving the mouse.
+6. Use `desktop_batch` with conditional steps (`if_text_exists`, `if_window_exists`, `optional`, `retries`) and waits (`wait_stable`, `wait_text`, `wait_text_gone`, `wait_window_closed`, `wait_cursor_idle`, `wait_pixel`, `wait_dialog`) to run multi-step workflows in ONE call with per-step `elapsed_ms`.
+7. Use `capture_occluded=True` (Windows.Graphics.Capture + PrintWindow fallback) when reading or screenshotting an obscured or GPU-rendered window.
 """
 
 mcp = MCPServer(
@@ -491,16 +491,18 @@ def desktop_uia_invoke(
         },
     )
     if is_dry_run():
+        overlay.check_abort()
         return {"dry_run": True, "name": name, "automation_id": automation_id, "element_index": element_index}
-    return uia.uia_invoke(
-        hwnd=hwnd,
-        name=name,
-        control_type=control_type,
-        automation_id=automation_id,
-        index=index,
-        element_index=element_index,
-        fallback_click=fallback_click,
-    )
+    with overlay.overlay_operation(f"UIA: {name or automation_id or element_index}", hwnd=hwnd):
+        return uia.uia_invoke(
+            hwnd=hwnd,
+            name=name,
+            control_type=control_type,
+            automation_id=automation_id,
+            index=index,
+            element_index=element_index,
+            fallback_click=fallback_click,
+        )
 
 
 @mcp.tool()
@@ -543,19 +545,21 @@ def desktop_uia_scroll(
     _check_hwnd_process(hwnd)
     audit_action("desktop_uia_scroll", {"hwnd": hwnd, "element_index": element_index, "direction": direction})
     if is_dry_run():
+        overlay.check_abort()
         return {"dry_run": True, "hwnd": hwnd, "direction": direction, "scroll_into_view": scroll_into_view}
-    return uia.uia_scroll_control(
-        hwnd=hwnd,
-        element_index=element_index,
-        name=name,
-        control_type=control_type,
-        automation_id=automation_id,
-        index=index,
-        direction=direction,
-        amount=amount,
-        count=count,
-        scroll_into_view=scroll_into_view,
-    )
+    with overlay.overlay_operation(f"Прокрутка UIA ({direction})", hwnd=hwnd):
+        return uia.uia_scroll_control(
+            hwnd=hwnd,
+            element_index=element_index,
+            name=name,
+            control_type=control_type,
+            automation_id=automation_id,
+            index=index,
+            direction=direction,
+            amount=amount,
+            count=count,
+            scroll_into_view=scroll_into_view,
+        )
 
 
 @mcp.tool()
@@ -745,21 +749,22 @@ def desktop_mouse_click(
             "modifiers": modifiers,
         },
     )
-    return _execute_click(
-        x=x,
-        y=y,
-        button=button,
-        clicks=clicks,
-        interval_ms=interval_ms,
-        hwnd=hwnd,
-        relative=relative,
-        element_index=element_index,
-        ocr_index=ocr_index,
-        ocr_cache_key=ocr_cache_key,
-        activate_window=activate_window,
-        modifiers=modifiers,
-        dry=is_dry_run(),
-    )
+    with overlay.overlay_operation("Клик мышью", hwnd=hwnd):
+        return _execute_click(
+            x=x,
+            y=y,
+            button=button,
+            clicks=clicks,
+            interval_ms=interval_ms,
+            hwnd=hwnd,
+            relative=relative,
+            element_index=element_index,
+            ocr_index=ocr_index,
+            ocr_cache_key=ocr_cache_key,
+            activate_window=activate_window,
+            modifiers=modifiers,
+            dry=is_dry_run(),
+        )
 
 
 @mcp.tool()
@@ -778,10 +783,12 @@ def desktop_mouse_drag(
     check_point_allowed(x2, y2)
     audit_action("desktop_mouse_drag", {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "button": button})
     if is_dry_run():
+        overlay.check_abort()
         return {"dry_run": True, "from": [x1, y1], "to": [x2, y2], "button": button}
-    return input_ctrl.mouse_drag(
-        x1=x1, y1=y1, x2=x2, y2=y2, button=button, steps=steps, duration_ms=duration_ms
-    )
+    with overlay.overlay_operation(f"Перетаскивание {x1},{y1} → {x2},{y2}"):
+        return input_ctrl.mouse_drag(
+            x1=x1, y1=y1, x2=x2, y2=y2, button=button, steps=steps, duration_ms=duration_ms
+        )
 
 
 @mcp.tool()
@@ -795,8 +802,10 @@ def desktop_mouse_scroll(
     _check_hwnd_process(None)
     audit_action("desktop_mouse_scroll", {"clicks": clicks, "x": x, "y": y, "horizontal": horizontal})
     if is_dry_run():
+        overlay.check_abort()
         return {"dry_run": True, "clicks": clicks, "horizontal": horizontal}
-    return input_ctrl.mouse_scroll(clicks=clicks, x=x, y=y, horizontal=horizontal)
+    with overlay.overlay_operation("Прокрутка колеса"):
+        return input_ctrl.mouse_scroll(clicks=clicks, x=x, y=y, horizontal=horizontal)
 
 
 @mcp.tool()
@@ -810,8 +819,10 @@ def desktop_type_text(
     _check_hwnd_process(None)
     audit_action("desktop_type_text", {"length": len(text), "press_enter": press_enter, "paste": paste})
     if is_dry_run():
+        overlay.check_abort()
         return {"dry_run": True, "typed_chars": len(text), "pressed_enter": press_enter, "paste": paste}
-    return input_ctrl.type_text(text=text, interval_ms=interval_ms, press_enter=press_enter, paste=paste)
+    with overlay.overlay_operation(f"Ввод текста ({len(text)} симв.)"):
+        return input_ctrl.type_text(text=text, interval_ms=interval_ms, press_enter=press_enter, paste=paste)
 
 
 @mcp.tool()
@@ -821,8 +832,10 @@ def desktop_press_hotkey(keys: list[str], confirm_dangerous: bool = False) -> di
     check_hotkey_allowed(keys, confirm_dangerous=confirm_dangerous)
     audit_action("desktop_press_hotkey", {"keys": keys, "confirm_dangerous": confirm_dangerous})
     if is_dry_run():
+        overlay.check_abort()
         return {"dry_run": True, "keys": keys}
-    pressed = input_ctrl.press_hotkey(keys)
+    with overlay.overlay_operation(f"Хоткей: {'+'.join(keys)}"):
+        pressed = input_ctrl.press_hotkey(keys)
     return {"keys": pressed}
 
 
@@ -937,10 +950,37 @@ def desktop_safety_policy(
 
 
 @mcp.tool()
+def desktop_overlay(
+    action: str = "status",
+    hwnd: int | None = None,
+    message: str | None = None,
+    auto_show: bool | None = None,
+) -> dict[str, Any]:
+    """Manage the click-through screen overlay & physical ESC abort state ('status', 'start', 'stop', 'reset', 'update', 'abort')."""
+    ctrl = overlay.get_overlay_controller()
+    act = action.lower().strip()
+    if act == "status":
+        return ctrl.status()
+    if act == "start":
+        if hwnd is not None:
+            _check_hwnd_process(hwnd)
+        return ctrl.start(hwnd=hwnd, message=message, auto_show=auto_show)
+    if act == "stop":
+        return ctrl.stop()
+    if act == "reset":
+        return ctrl.reset(auto_show=auto_show)
+    if act == "update":
+        return ctrl.update(message=message, hwnd=hwnd)
+    if act == "abort":
+        return ctrl.trigger_abort(reason=message or "Остановлено вручную")
+    raise ValueError("action must be 'status', 'start', 'stop', 'reset', 'update', or 'abort'")
+
+
+@mcp.tool()
 def desktop_wait(ms: int = 500) -> dict[str, int]:
-    """Pause execution for up to 10000 ms while waiting for UI updates."""
+    """Pause execution for up to 10000 ms while waiting for UI updates (interruptible via physical ESC)."""
     clamped = max(0, min(int(ms), 10000))
-    time.sleep(clamped / 1000.0)
+    overlay.interruptible_sleep(clamped / 1000.0)
     return {"waited_ms": clamped}
 
 
@@ -1314,7 +1354,9 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
     if act == "wait":
         ms = max(0, min(int(step.get("ms", 200)), 10000))
         if not dry:
-            time.sleep(ms / 1000.0)
+            overlay.interruptible_sleep(ms / 1000.0)
+        else:
+            overlay.check_abort()
         return {"waited_ms": ms}
 
     if act == "wait_stable":
@@ -1343,10 +1385,11 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
         deadline = time.perf_counter() + timeout_s
         found: list[dict[str, Any]] = []
         while time.perf_counter() < deadline:
+            overlay.check_abort()
             found = uia.list_windows(only_visible=True, title_contains=title_sub)
             if (want_open and found) or (not want_open and not found):
                 break
-            time.sleep(0.05)
+            overlay.interruptible_sleep(0.05)
         return (
             {"found": bool(found), "windows": found[:3]}
             if want_open
@@ -1516,57 +1559,73 @@ def desktop_batch(
 
     dry = is_dry_run()
     results: list[dict[str, Any]] = []
+    first_hwnd = next(
+        (int(s["hwnd"]) for s in actions if s.get("hwnd") is not None),
+        next((int(s["target_hwnd"]) for s in actions if s.get("target_hwnd") is not None), None),
+    )
 
-    for idx, step in enumerate(actions):
-        act = str(step.get("action", "")).lower().strip()
-        if not act:
-            raise ValueError(f"Step {idx} is missing 'action'")
+    with overlay.overlay_operation(f"Пакет (0/{len(actions)})", hwnd=first_hwnd):
+        for idx, step in enumerate(actions):
+            overlay.check_abort()
+            act = str(step.get("action", "")).lower().strip()
+            if not act:
+                raise ValueError(f"Step {idx} is missing 'action'")
 
-        t_step = time.perf_counter()
-        if not dry:
-            cond_ok, reason = _evaluate_step_condition(step, monitor_id)
-            if not cond_ok:
-                results.append(
-                    {
-                        "step": idx,
-                        "action": act,
-                        "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
-                        "result": {"skipped": True, "reason": reason},
-                    }
-                )
-                continue
+            step_hwnd = (
+                int(step["hwnd"])
+                if step.get("hwnd") is not None
+                else (int(step["target_hwnd"]) if step.get("target_hwnd") is not None else None)
+            )
+            overlay.update_overlay(message=f"Шаг {idx + 1}/{len(actions)}: {act}", hwnd=step_hwnd)
 
-        optional = bool(step.get("optional", False))
-        retries = max(0, min(int(step.get("retries", 0)), 5))
-        retry_delay_s = max(0.05, min(int(step.get("retry_delay_ms", 200)), 2000) / 1000.0)
-
-        attempt = 0
-        while True:
-            try:
-                res = _execute_batch_step(act, step, monitor_id=monitor_id, dry=dry)
-                break
-            except Exception as exc:
-                if not dry and attempt < retries:
-                    attempt += 1
-                    time.sleep(retry_delay_s)
+            t_step = time.perf_counter()
+            if not dry:
+                cond_ok, reason = _evaluate_step_condition(step, monitor_id)
+                if not cond_ok:
+                    results.append(
+                        {
+                            "step": idx,
+                            "action": act,
+                            "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                            "result": {"skipped": True, "reason": reason},
+                        }
+                    )
                     continue
-                if optional:
-                    res = {"skipped": True, "error": str(exc), "attempts": attempt + 1}
+
+            optional = bool(step.get("optional", False))
+            retries = max(0, min(int(step.get("retries", 0)), 5))
+            retry_delay_s = max(0.05, min(int(step.get("retry_delay_ms", 200)), 2000) / 1000.0)
+
+            attempt = 0
+            while True:
+                overlay.check_abort()
+                try:
+                    res = _execute_batch_step(act, step, monitor_id=monitor_id, dry=dry)
                     break
-                raise
+                except overlay.AutomationAbortedError:
+                    raise
+                except Exception as exc:
+                    if not dry and attempt < retries:
+                        attempt += 1
+                        overlay.interruptible_sleep(retry_delay_s)
+                        continue
+                    if optional:
+                        res = {"skipped": True, "error": str(exc), "attempts": attempt + 1}
+                        break
+                    raise
 
-        delay_ms = int(step.get("delay_ms", 5 if act not in _NO_DELAY_BATCH_ACTS else 0))
-        if delay_ms > 0 and not dry:
-            time.sleep(min(delay_ms, 2000) / 1000.0)
+            delay_ms = int(step.get("delay_ms", 5 if act not in _NO_DELAY_BATCH_ACTS else 0))
+            if delay_ms > 0 and not dry:
+                overlay.interruptible_sleep(min(delay_ms, 2000) / 1000.0)
 
-        results.append(
-            {
-                "step": idx,
-                "action": act,
-                "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
-                "result": res,
-            }
-        )
+            results.append(
+                {
+                    "step": idx,
+                    "action": act,
+                    "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                    "result": res,
+                }
+            )
 
     audit_action("desktop_batch", {"steps": len(results), "capture_after": capture_after})
     payload: dict[str, Any] = {"steps_executed": len(results), "results": results}

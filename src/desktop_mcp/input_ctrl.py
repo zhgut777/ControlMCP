@@ -8,6 +8,8 @@ from pathlib import Path
 import time
 from typing import Iterable
 
+from .overlay import check_abort, interruptible_sleep
+
 from .winapi import (
     INPUT,
     INPUT_KEYBOARD,
@@ -225,9 +227,10 @@ def mouse_click(
 
     try:
         for i in range(clicks):
+            check_abort()
             _send_inputs([_mouse_event(0, 0, down_flag), _mouse_event(0, 0, up_flag)])
             if i + 1 < clicks and interval_ms > 0:
-                time.sleep(interval_ms / 1000.0)
+                interruptible_sleep(interval_ms / 1000.0)
     finally:
         if held:
             _send_modifier_events(held, key_up=True)
@@ -294,6 +297,7 @@ def mouse_drag(
     step_delay = max(0.0, duration_ms / 1000.0 / steps)
     try:
         for i in range(1, steps + 1):
+            check_abort()
             ix = round(x1 + (x2 - x1) * (i / steps))
             iy = round(y1 + (y2 - y1) * (i / steps))
             nx, ny = to_absolute_virtual_coords(ix, iy)
@@ -301,7 +305,7 @@ def mouse_drag(
                 [_mouse_event(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]
             )
             if step_delay > 0:
-                time.sleep(step_delay)
+                interruptible_sleep(step_delay)
     finally:
         _send_inputs([_mouse_event(0, 0, up_flag)])
 
@@ -407,6 +411,7 @@ def type_text(
     else:
         delay = interval_ms / 1000.0
         for unit in code_units:
+            check_abort()
             if unit == 0x000A:
                 press_hotkey(["enter"])
             elif unit == 0x000D:
@@ -420,7 +425,7 @@ def type_text(
                         _key_event(vk=0, scan=unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
                     ]
                 )
-            time.sleep(delay)
+            interruptible_sleep(delay)
 
     if press_enter:
         press_hotkey(["enter"])

@@ -13,6 +13,7 @@ from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
 from winrt.windows.storage.streams import DataWriter
 
+from .overlay import interruptible_sleep
 from .screen import get_window_capture_region, grab_window_or_screen
 
 # Cache latest OCR line centers per target key (hwnd or 0 for full monitor)
@@ -360,7 +361,7 @@ def wait_for_text(
                 "text": text,
                 "elapsed_ms": round((time.perf_counter() - start) * 1000),
             }
-        time.sleep(poll_s)
+        interruptible_sleep(poll_s)
 
 
 def wait_for_text_gone(
@@ -400,4 +401,4 @@ def wait_for_text_gone(
                 "text": text,
                 "elapsed_ms": round((time.perf_counter() - start) * 1000),
             }
-        time.sleep(poll_s)
+        interruptible_sleep(poll_s)

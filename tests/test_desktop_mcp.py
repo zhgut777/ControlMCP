@@ -243,6 +243,7 @@ def test_stdio_end_to_end_handshake_and_tools() -> None:
                     "desktop_clipboard_extra",
                     "desktop_process_control",
                     "desktop_safety_policy",
+                    "desktop_overlay",
                     "desktop_arrange_workspace",
                     "desktop_set_topmost",
                     "desktop_restore_layout",
@@ -880,3 +881,64 @@ def test_safety_zone_hotkey_guardrails_and_conditional_batch(monkeypatch: pytest
         asyncio.run(_run_cond())
     finally:
         safety.configure_safety_policy(clear=True)
+
+
+def test_overlay_hook_filter_bitmap_and_esc_abort_latch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+    from desktop_mcp import input_ctrl, overlay
+
+    assert overlay.should_abort_from_hook_event(winapi.VK_ESCAPE, 0, winapi.WM_KEYDOWN) is True
+    assert overlay.should_abort_from_hook_event(winapi.VK_ESCAPE, 0, winapi.WM_SYSKEYDOWN) is True
+    assert overlay.should_abort_from_hook_event(winapi.VK_ESCAPE, winapi.LLKHF_INJECTED, winapi.WM_KEYDOWN) is False
+    assert (
+        overlay.should_abort_from_hook_event(winapi.VK_ESCAPE, winapi.LLKHF_LOWER_IL_INJECTED, winapi.WM_KEYDOWN)
+        is False
+    )
+    assert overlay.should_abort_from_hook_event(winapi.VK_ESCAPE, 0, 0x0101) is False  # WM_KEYUP
+    assert overlay.should_abort_from_hook_event(0x41, 0, winapi.WM_KEYDOWN) is False
+
+    bgra_active = overlay.render_overlay_premultiplied_bgra(800, 500, "Шаг 2/5: click_text", aborted=False)
+    bgra_abort = overlay.render_overlay_premultiplied_bgra(800, 500, "ПРЕРВАНО ПО ESC", aborted=True)
+    assert len(bgra_active) == 800 * 500 * 4
+    assert len(bgra_abort) == 800 * 500 * 4
+    # Center interior pixel must stay fully transparent (alpha == 0)
+    mid_offset = (250 * 800 + 400) * 4
+    assert bgra_active[mid_offset + 3] == 0
+    # Top-left border pixel must be opaque/visible
+    assert bgra_active[3] > 200 and bgra_abort[3] > 200
+
+    ctrl = overlay.get_overlay_controller()
+    monkeypatch.setenv("DESKTOP_MCP_DRY_RUN", "1")
+    try:
+        st = server.desktop_overlay(action="start", message="Тест", auto_show=True)
+        assert st["session_active"] is True and st["aborted"] is False
+
+        # Verify interruptible_sleep wakes up immediately when trigger_abort() fires
+        t0 = time.perf_counter()
+        threading.Timer(0.05, lambda: ctrl.trigger_abort("ESC")).start()
+        with pytest.raises(overlay.AutomationAbortedError):
+            overlay.interruptible_sleep(5.0)
+        assert (time.perf_counter() - t0) < 1.0
+
+        # Latched abort must block subsequent automation calls even in dry-run or optional batch steps
+        with pytest.raises(overlay.AutomationAbortedError):
+            server.desktop_mouse_click(x=600, y=600)
+
+        # Release verification for mouse_drag if aborted mid-drag
+        sent_events: list[int] = []
+        monkeypatch.setattr(input_ctrl, "_send_inputs", lambda items: sent_events.append(len(items)))
+        monkeypatch.setattr(input_ctrl, "mouse_move", lambda x, y: (x, y))
+        monkeypatch.setattr(input_ctrl, "get_cursor_pos", lambda: (100, 100))
+        with pytest.raises(overlay.AutomationAbortedError):
+            input_ctrl.mouse_drag(10, 10, 200, 200, steps=4, duration_ms=10)
+        # Button down (1) before step loop + button up (1) in finally
+        assert len(sent_events) == 2
+
+        reset_st = server.desktop_overlay(action="reset")
+        assert reset_st["aborted"] is False
+        ok_click = server.desktop_mouse_click(x=600, y=600)
+        assert ok_click["dry_run"] is True
+    finally:
+        ctrl.reset()
+        ctrl.stop()

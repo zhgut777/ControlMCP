@@ -10,6 +10,8 @@ from typing import Any
 
 import uiautomation as auto
 
+from .overlay import interruptible_sleep
+
 from .winapi import (
     GW_OWNER,
     SW_MAXIMIZE,
@@ -40,7 +42,7 @@ _IGNORED_AUTO_TARGET_PROCS = {
     "applicationframehost.exe",
     "textinputhost.exe",
 }
-_IGNORED_AUTO_TARGET_CLASSES = {"Progman", "Shell_TrayWnd", "WorkerW"}
+_IGNORED_AUTO_TARGET_CLASSES = {"Progman", "Shell_TrayWnd", "WorkerW", "ControlMCPOverlayWindow"}
 
 INTERACTIVE_CONTROL_TYPES = {
     "ButtonControl",
@@ -949,4 +951,4 @@ def wait_dialog(
             return {"found": True, "dialogs": found, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
         if time.perf_counter() >= deadline:
             return {"found": False, "dialogs": [], "elapsed_ms": round((time.perf_counter() - start) * 1000)}
-        time.sleep(poll_s)
+        interruptible_sleep(poll_s)

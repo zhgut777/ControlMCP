@@ -15,6 +15,7 @@ import mss
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
+from .overlay import check_abort, interruptible_sleep
 from .winapi import (
     ensure_dpi_aware,
     get_cursor_pos,
@@ -239,6 +240,7 @@ def wait_until_stable(
     last_ratio = 0.0
 
     while True:
+        check_abort()
         now = time.perf_counter()
         if now - start >= timeout_s:
             return {
@@ -247,7 +249,7 @@ def wait_until_stable(
                 "elapsed_ms": round((now - start) * 1000),
                 "last_diff_ratio": round(last_ratio, 5),
             }
-        time.sleep(poll_s)
+        interruptible_sleep(poll_s)
         curr = _thumb()
         now = time.perf_counter()
 
@@ -819,7 +821,7 @@ def wait_for_image(
             }
         if time.perf_counter() >= deadline:
             return {"found": False, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
-        time.sleep(poll_s)
+        interruptible_sleep(poll_s)
 
 
 def get_pixel_color(x: int, y: int) -> dict[str, Any]:
@@ -870,7 +872,7 @@ def wait_pixel_color(
             }
         if time.perf_counter() >= deadline:
             return {"matched": False, "pixel": cur, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
-        time.sleep(poll_s)
+        interruptible_sleep(poll_s)
 
 
 def wait_cursor_idle(
@@ -886,6 +888,7 @@ def wait_cursor_idle(
     idle_since: float | None = None
 
     while True:
+        check_abort()
         status = get_cursor_status()
         now = time.perf_counter()
         if not status["is_busy"]:
@@ -897,4 +900,4 @@ def wait_cursor_idle(
             idle_since = None
         if now >= deadline:
             return {"idle": False, "cursor": status, "elapsed_ms": round((now - start) * 1000)}
-        time.sleep(poll_s)
+        interruptible_sleep(poll_s)
