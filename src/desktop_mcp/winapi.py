@@ -126,6 +126,15 @@ class RECT(ctypes.Structure):
     ]
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
         ("biSize", wintypes.DWORD),
@@ -426,6 +435,16 @@ kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
 kernel32.GlobalUnlock.restype = wintypes.BOOL
 
+MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HANDLE, wintypes.HDC, ctypes.POINTER(RECT), wintypes.LPARAM
+)
+user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.POINTER(MONITORINFO))
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.EnumDisplayMonitors.argtypes = (wintypes.HDC, ctypes.POINTER(RECT), MONITORENUMPROC, wintypes.LPARAM)
+user32.EnumDisplayMonitors.restype = wintypes.BOOL
+
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user32.EnumWindows.argtypes = (WNDENUMPROC, wintypes.LPARAM)
 user32.EnumWindows.restype = wintypes.BOOL
@@ -557,6 +576,42 @@ def get_work_area() -> tuple[int, int, int, int]:
     if not user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
         raise ctypes.WinError(ctypes.get_last_error())
     return rect.left, rect.top, rect.right, rect.bottom
+
+
+def get_monitor_work_area(
+    monitor_id: int | None = None,
+    hwnd: int | None = None,
+) -> tuple[int, int, int, int]:
+    """Return usable work area (left, top, right, bottom) for `monitor_id` (1-based) or `hwnd`'s monitor."""
+    ensure_dpi_aware()
+    if monitor_id is None and hwnd is None:
+        return get_work_area()
+
+    if hwnd is not None and monitor_id is None:
+        hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)  # MONITOR_DEFAULTTONEAREST
+        if hmon:
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                w = mi.rcWork
+                return int(w.left), int(w.top), int(w.right), int(w.bottom)
+        return get_work_area()
+
+    work_areas: list[tuple[int, int, int, int]] = []
+
+    def _cb(hmon: int, _hdc: int, _lprect: Any, _lparam: int) -> bool:
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            w = mi.rcWork
+            work_areas.append((int(w.left), int(w.top), int(w.right), int(w.bottom)))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
+    idx = max(1, int(monitor_id or 1)) - 1
+    if 0 <= idx < len(work_areas):
+        return work_areas[idx]
+    return get_work_area()
 
 
 def is_window_maximized(hwnd: int) -> bool:

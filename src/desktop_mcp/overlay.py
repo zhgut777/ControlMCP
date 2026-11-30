@@ -98,6 +98,40 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageF
     return ImageFont.load_default(size=size)
 
 
+def _rgba_pil_to_premultiplied_bgra(img: Image.Image) -> np.ndarray:
+    arr = np.asarray(img, dtype=np.uint16)
+    alpha = arr[:, :, 3:4]
+    rgb = (arr[:, :, :3] * alpha + 127) // 255
+    bgra = np.empty_like(arr, dtype=np.uint8)
+    bgra[:, :, 0] = rgb[:, :, 2]
+    bgra[:, :, 1] = rgb[:, :, 1]
+    bgra[:, :, 2] = rgb[:, :, 0]
+    bgra[:, :, 3] = alpha[:, :, 0]
+    return bgra
+
+
+_BORDER_CACHE: dict[tuple[int, int, bool, int], np.ndarray] = {}
+
+
+def _get_cached_border_bgra(w: int, h: int, aborted: bool, bw: int) -> np.ndarray:
+    key = (w, h, aborted, bw)
+    cached = _BORDER_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    accent = _RED if aborted else _CYAN
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rectangle((0, 0, w - 1, h - 1), outline=(*accent, 235), width=bw)
+    if w > 12 and h > 12:
+        d.rectangle((bw, bw, w - 1 - bw, h - 1 - bw), outline=(*accent, 70), width=2)
+    arr = _rgba_pil_to_premultiplied_bgra(img)
+    if len(_BORDER_CACHE) >= 4:
+        _BORDER_CACHE.clear()
+    _BORDER_CACHE[key] = arr
+    return arr
+
+
 def render_overlay_premultiplied_bgra(
     width: int,
     height: int,
@@ -105,25 +139,19 @@ def render_overlay_premultiplied_bgra(
     aborted: bool = False,
     border_px: int = 4,
 ) -> bytes:
-    """Render translucent border + HiDPI-scaled dark frosted pill into Win32 premultiplied BGRA bytes."""
+    """Render translucent border (cached) + HiDPI-scaled top pill into Win32 premultiplied BGRA bytes."""
     w = max(120, int(width))
     h = max(80, int(height))
     scale = max(1.0, min(w / 1450.0, 2.0))
+    bw = max(2, min(round(border_px * min(scale, 1.5)), 10))
+    out = _get_cached_border_bgra(w, h, aborted, bw).copy()
+
     f_bold = _load_font(max(16, round(18 * scale)), bold=True)
     f_reg = _load_font(max(15, round(16 * scale)), bold=False)
     f_badge = _load_font(max(13, round(14 * scale)), bold=True)
-
     accent = _RED if aborted else _CYAN
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
 
-    # Outer soft glow + crisp scaled border frame (interior remains 100% transparent)
-    bw = max(2, min(round(border_px * min(scale, 1.5)), 10))
-    d.rectangle((0, 0, w - 1, h - 1), outline=(*accent, 235), width=bw)
-    if w > 12 and h > 12:
-        d.rectangle((bw, bw, w - 1 - bw, h - 1 - bw), outline=(*accent, 70), width=2)
-
-    # Floating status pill at top-center (generously sized for quick readability)
+    # Floating status pill at top-center — rendered only in its tight bounding box (~40x faster)
     title = "ControlMCP"
     step_txt = (message or ("ПРЕРВАНО ПО ESC" if aborted else "Управление экраном")).strip()
     if len(step_txt) > 64:
@@ -133,9 +161,10 @@ def render_overlay_premultiplied_bgra(
     pad_x = round(22 * scale)
     gap = round(16 * scale)
     dot_r = round(7 * scale)
-    title_w = d.textlength(title, font=f_bold)
-    step_w = d.textlength(step_txt, font=f_reg)
-    badge_w = d.textlength(badge, font=f_badge) + round(28 * scale)
+    dummy = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    title_w = dummy.textlength(title, font=f_bold)
+    step_w = dummy.textlength(step_txt, font=f_reg)
+    badge_w = dummy.textlength(badge, font=f_badge) + round(28 * scale)
     pw = min(
         w - round(24 * scale),
         int(pad_x + dot_r * 2 + gap + title_w + gap * 2 + step_w + gap + badge_w + pad_x),
@@ -147,15 +176,17 @@ def render_overlay_premultiplied_bgra(
         x1 = x0 + pw
         y1 = y0 + ph
 
+        pill_img = Image.new("RGBA", (pw + 2, ph + 2), (0, 0, 0, 0))
+        d = ImageDraw.Draw(pill_img)
         d.rounded_rectangle(
-            (x0, y0, x1, y1),
+            (0, 0, pw, ph),
             radius=ph // 2,
             fill=(18, 22, 32, 236),
             outline=(*accent, 240),
             width=max(2, round(2 * scale)),
         )
-        mid_y = (y0 + y1) // 2
-        cx = x0 + pad_x
+        mid_y = ph // 2
+        cx = pad_x
         if aborted:
             d.rectangle((cx, mid_y - dot_r, cx + dot_r * 2, mid_y + dot_r), fill=(*accent, 255))
         else:
@@ -165,18 +196,18 @@ def render_overlay_premultiplied_bgra(
         d.text((cx, mid_y), title, font=f_bold, fill=(242, 246, 255, 255), anchor="lm")
         cx += int(title_w) + gap
         sep_pad = round(10 * scale)
-        d.line((cx, y0 + sep_pad, cx, y1 - sep_pad), fill=(255, 255, 255, 65), width=max(1, round(scale)))
+        d.line((cx, sep_pad, cx, ph - sep_pad), fill=(255, 255, 255, 65), width=max(1, round(scale)))
         cx += gap
 
-        max_step_x = x1 - int(badge_w) - round(18 * scale)
+        max_step_x = pw - int(badge_w) - round(18 * scale)
         if cx + 24 < max_step_x:
             d.text((cx, mid_y), step_txt, font=f_reg, fill=(216, 228, 244, 255), anchor="lm")
 
         b_pad_y = round(8 * scale)
-        bx1 = x1 - round(12 * scale)
+        bx1 = pw - round(12 * scale)
         bx0 = max(cx + 8, bx1 - int(badge_w))
         d.rounded_rectangle(
-            (bx0, y0 + b_pad_y, bx1, y1 - b_pad_y),
+            (bx0, b_pad_y, bx1, ph - b_pad_y),
             radius=max(10, (ph - b_pad_y * 2) // 2),
             fill=(*accent, 45),
             outline=(*accent, 195),
@@ -184,16 +215,13 @@ def render_overlay_premultiplied_bgra(
         )
         d.text(((bx0 + bx1) // 2, mid_y), badge, font=f_badge, fill=(*accent, 255), anchor="mm")
 
-    # Convert RGBA -> Win32 top-down premultiplied BGRA cleanly with NumPy
-    arr = np.asarray(img, dtype=np.uint16)
-    alpha = arr[:, :, 3:4]
-    rgb = (arr[:, :, :3] * alpha + 127) // 255
-    bgra = np.empty_like(arr, dtype=np.uint8)
-    bgra[:, :, 0] = rgb[:, :, 2]
-    bgra[:, :, 1] = rgb[:, :, 1]
-    bgra[:, :, 2] = rgb[:, :, 0]
-    bgra[:, :, 3] = alpha[:, :, 0]
-    return bgra.tobytes()
+        pill_bgra = _rgba_pil_to_premultiplied_bgra(pill_img)
+        copy_w = min(pill_bgra.shape[1], w - x0)
+        copy_h = min(pill_bgra.shape[0], h - y0)
+        if copy_w > 0 and copy_h > 0:
+            out[y0 : y0 + copy_h, x0 : x0 + copy_w] = pill_bgra[:copy_h, :copy_w]
+
+    return out.tobytes()
 
 
 class OverlayController:

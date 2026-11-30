@@ -19,6 +19,7 @@ from .winapi import (
     SW_RESTORE,
     WNDENUMPROC,
     ensure_dpi_aware,
+    get_monitor_work_area,
     get_process_name,
     get_window_class,
     get_window_pid,
@@ -202,26 +203,37 @@ def arrange_workspace(
     chat_side: str = "left",
     chat_ratio: float = 0.30,
     keep_chat_topmost: bool = False,
+    chat_monitor_id: int | None = None,
+    target_monitor_id: int | None = None,
 ) -> dict[str, Any]:
-    """Tile the Antigravity chat window on one side and the target app on the other so chat stays visible."""
+    """Tile Antigravity chat and target window (on same monitor side-by-side or across two monitors)."""
     ensure_dpi_aware()
     side = chat_side.lower().strip()
     if side not in {"left", "right"}:
         raise ValueError("chat_side must be 'left' or 'right'")
 
     ratio = max(0.20, min(float(chat_ratio), 0.50))
-    w_left, w_top, w_right, w_bottom = get_work_area()
-    work_w = max(600, w_right - w_left)
-    work_h = max(400, w_bottom - w_top)
-
-    chat_w = max(420, round(work_w * ratio))
-    target_w = work_w - chat_w
-    if side == "left":
-        chat_box = (w_left, w_top, chat_w, work_h)
-        target_box = (w_left + chat_w, w_top, target_w, work_h)
+    if chat_monitor_id is not None and target_monitor_id is not None and chat_monitor_id != target_monitor_id:
+        c_l, c_t, c_r, c_b = get_monitor_work_area(monitor_id=chat_monitor_id)
+        t_l, t_t, t_r, t_b = get_monitor_work_area(monitor_id=target_monitor_id)
+        chat_box = (c_l, c_t, max(400, c_r - c_l), max(300, c_b - c_t))
+        target_box = (t_l, t_t, max(400, t_r - t_l), max(300, t_b - t_t))
+        w_left, w_top, w_right, w_bottom = t_l, t_t, t_r, t_b
     else:
-        target_box = (w_left, w_top, target_w, work_h)
-        chat_box = (w_left + target_w, w_top, chat_w, work_h)
+        mon = target_monitor_id or chat_monitor_id
+        w_left, w_top, w_right, w_bottom = (
+            get_monitor_work_area(monitor_id=mon) if mon is not None else get_work_area()
+        )
+        work_w = max(600, w_right - w_left)
+        work_h = max(400, w_bottom - w_top)
+        chat_w = max(420, round(work_w * ratio))
+        target_w = work_w - chat_w
+        if side == "left":
+            chat_box = (w_left, w_top, chat_w, work_h)
+            target_box = (w_left + chat_w, w_top, target_w, work_h)
+        else:
+            target_box = (w_left, w_top, target_w, work_h)
+            chat_box = (w_left + target_w, w_top, chat_w, work_h)
 
     chat_win = find_antigravity_window()
     chat_hwnd = int(chat_win["hwnd"]) if chat_win else None
@@ -642,6 +654,8 @@ def get_window_state(
             root = _get_root_control(target_hwnd if target_hwnd else None)
             cached: list[dict[str, Any]] = []
             lines: list[str] = []
+            seen_pos: set[tuple[str, str, int, int]] = set()
+            has_bounds = r > l and b > t
             queue: deque[tuple[auto.Control, int]] = deque([(root, 0)])
             visited = 0
 
@@ -654,12 +668,22 @@ def get_window_state(
 
                 if depth > 0 and (not interactive_only or is_inter or name):
                     info = _serialize_control(ctrl)
-                    if "center" in info and (is_inter or name or "value" in info):
-                        idx = len(cached)
-                        cached.append(info)
-                        cx, cy = info["center"]["x"], info["center"]["y"]
-                        val_part = f" val={info['value']!r}" if "value" in info else ""
-                        lines.append(f"[{idx}] {ctype} {name!r}{val_part} @ {cx},{cy}")
+                    center = info.get("center")
+                    if center and (is_inter or name or "value" in info):
+                        cx, cy = int(center["x"]), int(center["y"])
+                        aid = (info.get("automation_id") or "").strip()
+                        in_bounds = not has_bounds or (l - 12 <= cx <= r + 12 and t - 12 <= cy <= b + 12)
+                        noisy_empty = interactive_only and not name and "value" not in info and not aid and ctype in {
+                            "CustomControl",
+                            "ButtonControl",
+                        }
+                        dedup_key = (ctype, name, cx // 6, cy // 6)
+                        if in_bounds and not noisy_empty and dedup_key not in seen_pos:
+                            seen_pos.add(dedup_key)
+                            idx = len(cached)
+                            cached.append(info)
+                            val_part = f" val={info['value']!r}" if "value" in info else ""
+                            lines.append(f"[{idx}] {ctype} {name!r}{val_part} @ {cx},{cy}")
 
                 if depth < max_depth:
                     try:
@@ -952,3 +976,64 @@ def wait_dialog(
         if time.perf_counter() >= deadline:
             return {"found": False, "dialogs": [], "elapsed_ms": round((time.perf_counter() - start) * 1000)}
         interruptible_sleep(poll_s)
+
+
+def handle_file_dialog(
+    path: str,
+    hwnd: int | None = None,
+    submit: bool = True,
+    timeout_ms: int = 4000,
+) -> dict[str, Any]:
+    """Fill a native Windows #32770 Open/Save file dialog's filename box and optionally confirm it."""
+    from pathlib import Path
+    from .input_ctrl import mouse_click, press_hotkey, type_text
+
+    target_path = str(Path(path).expanduser())
+    if not target_path.strip():
+        raise ValueError("path must not be empty")
+
+    dlg_hwnd: int | None = None
+    if hwnd is not None and get_window_class(hwnd) == "#32770":
+        dlg_hwnd = int(hwnd)
+    else:
+        dlg_res = wait_dialog(hwnd=hwnd, timeout_ms=timeout_ms, poll_ms=80)
+        if dlg_res["found"]:
+            dlg_hwnd = int(dlg_res["dialogs"][0]["hwnd"])
+        else:
+            for win in list_windows(only_visible=True):
+                if win.get("class_name") == "#32770":
+                    dlg_hwnd = int(win["hwnd"])
+                    break
+
+    if dlg_hwnd is None:
+        raise LookupError("No visible Open/Save file dialog (#32770) found")
+
+    focus_window(dlg_hwnd)
+    method = "type_paste"
+    with auto.UIAutomationInitializerInThread():
+        auto.SetGlobalSearchTimeout(1.0)
+        edits = find_ui_elements(hwnd=dlg_hwnd, control_type="EditControl", max_depth=6, max_results=10)
+        target_edit = next(
+            (e for e in edits if str(e.get("automation_id")) == "1148"),
+            next(
+                (
+                    e
+                    for e in edits
+                    if any(k in (e.get("name") or "").lower() for k in ("имя файла", "file name", "файл"))
+                ),
+                edits[-1] if edits else None,
+            ),
+        )
+        if target_edit and "center" in target_edit:
+            c = target_edit["center"]
+            mouse_click(x=c["x"], y=c["y"], button="left", clicks=1)
+        press_hotkey(["ctrl", "a"])
+        type_text(target_path, press_enter=submit, paste=True)
+
+    return {
+        "handled": True,
+        "dialog_hwnd": dlg_hwnd,
+        "path": target_path,
+        "submitted": submit,
+        "method": method,
+    }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from typing import Any
@@ -11,7 +12,7 @@ from typing import Any
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import ImageContent, TextContent
 
-from . import apps, input_ctrl, ocr, overlay, screen, uia
+from . import apps, input_ctrl, macros, ocr, overlay, screen, uia
 from .safety import (
     audit_action,
     check_hotkey_allowed,
@@ -40,13 +41,13 @@ from .winapi import (
 INSTRUCTIONS = """\
 Windows desktop screen reading and full control server.
 Recommended fast & chat-safe workflow:
-1. Launch or discover installed/running apps directly via `desktop_list_apps` / `desktop_launch_app` (or `"launch_app"` in `desktop_batch`) without Win+R menus.
-2. Before interacting with a full-screen window, call `desktop_arrange_workspace` (or `"arrange_workspace"` inside `desktop_batch`) so the Antigravity chat stays visible side-by-side without overlapping the target window. Use `desktop_safety_policy(protect_chat=True)` to forbid accidental clicks on Antigravity.
-3. Active control automatically shows a non-blocking click-through screen overlay (hidden from OCR/screenshots via `WDA_EXCLUDEFROMCAPTURE`). The user can press physical `ESC` at any moment to abort immediately; use `desktop_overlay(action='start'|'stop'|'reset'|'status')` to manage session mode or clear an `ESC` abort latch.
-4. Prefer `desktop_window_state` (returns `focused_element`, compact indexed UIA tree `[idx]`, and optional OCR), `desktop_ocr` (`compact=True` or `diff_from_previous=True`), or `desktop_ocr_near` BEFORE taking screenshots. You can pass `element_index`, `ocr_index`, or window-relative `(x, y)` with `hwnd` directly to `desktop_mouse_click` or `desktop_batch`.
-5. For icon toolbars or non-text controls, use `desktop_find_image` / `"click_image"`. Use `desktop_uia_read`, `desktop_uia_invoke`, `desktop_uia_scroll`, and `desktop_wait_dialog` for native controls/dialogs without moving the mouse.
-6. Use `desktop_batch` with conditional steps (`if_text_exists`, `if_window_exists`, `optional`, `retries`) and waits (`wait_stable`, `wait_text`, `wait_text_gone`, `wait_window_closed`, `wait_cursor_idle`, `wait_pixel`, `wait_dialog`) to run multi-step workflows in ONE call with per-step `elapsed_ms`.
-7. Use `capture_occluded=True` (Windows.Graphics.Capture + PrintWindow fallback) when reading or screenshotting an obscured or GPU-rendered window.
+1. Open or focus + tile any app or URL in ONE call via `desktop_ensure_window` (or `"ensure_window"` in `desktop_batch`). For direct app launching use `desktop_list_apps` / `desktop_launch_app`.
+2. Keep Antigravity chat visible via `desktop_arrange_workspace` (supports `chat_monitor_id` & `target_monitor_id` for dual monitors) and enable `desktop_safety_policy(protect_chat=True)`.
+3. Active control shows a HiDPI click-through overlay (hidden from OCR/screenshots via `WDA_EXCLUDEFROMCAPTURE`). Physical `ESC` aborts immediately; use `desktop_overlay(action='start'|'stop'|'reset'|'status')` to control sessions or clear the abort latch.
+4. Prefer `desktop_window_state` (deduplicated `[idx]` UIA tree + `focused_element` + optional OCR), `desktop_ocr` (`compact=True` / `diff_from_previous=True`), or `desktop_ocr_near` BEFORE screenshots. Use `offset_x`/`offset_y` on clicks to hit inputs beside text labels in 1 step.
+5. For icon toolbars or long lists, use `desktop_find_image`, `desktop_scroll_until`, `desktop_handle_file_dialog`, `desktop_uia_read`, `desktop_uia_invoke`, `desktop_uia_scroll`, and `desktop_wait_dialog`.
+6. Use `desktop_batch` with step variables (`$last_hwnd`, `$last_dialog`, `$last_x`, `$last_y`, `save_as`), conditions (`if_text_exists`, `if_window_exists`, `optional`, `retries`), and `wait_content_ready` (waits for non-blank rendered content like charts/apps), plus `desktop_macro` for saved recipes.
+7. Use `capture_occluded=True` (WGC + PrintWindow fallback) for obscured/GPU windows.
 """
 
 mcp = MCPServer(
@@ -315,13 +316,21 @@ def desktop_arrange_workspace(
     chat_side: str = "left",
     chat_ratio: float = 0.30,
     keep_chat_topmost: bool = False,
+    chat_monitor_id: int | None = None,
+    target_monitor_id: int | None = None,
 ) -> dict[str, Any]:
-    """Tile the Antigravity chat on one side of the screen and the target window on the other so chat stays visible."""
+    """Tile the Antigravity chat and target window (same monitor side-by-side or across two monitors)."""
     if target_hwnd is not None:
         _check_hwnd_process(target_hwnd)
     audit_action(
         "desktop_arrange_workspace",
-        {"target_hwnd": target_hwnd, "chat_side": chat_side, "chat_ratio": chat_ratio},
+        {
+            "target_hwnd": target_hwnd,
+            "chat_side": chat_side,
+            "chat_ratio": chat_ratio,
+            "chat_monitor_id": chat_monitor_id,
+            "target_monitor_id": target_monitor_id,
+        },
     )
     if is_dry_run():
         return {"dry_run": True, "target_hwnd": target_hwnd, "chat_side": chat_side}
@@ -330,6 +339,8 @@ def desktop_arrange_workspace(
         chat_side=chat_side,
         chat_ratio=chat_ratio,
         keep_chat_topmost=keep_chat_topmost,
+        chat_monitor_id=chat_monitor_id,
+        target_monitor_id=target_monitor_id,
     )
 
 
@@ -427,6 +438,249 @@ def desktop_window_state(
         max_depth=max_depth,
         max_nodes=max_nodes,
     )
+
+
+def _ensure_window_impl(
+    app: str | None = None,
+    url: str | None = None,
+    title_contains: str | None = None,
+    args: str | None = None,
+    arrange: bool = True,
+    chat_side: str = "left",
+    chat_ratio: float = 0.30,
+    chat_monitor_id: int | None = None,
+    target_monitor_id: int | None = None,
+    include_state: bool = True,
+    timeout_ms: int = 8000,
+) -> dict[str, Any]:
+    """Shared implementation for `desktop_ensure_window` and batch `'ensure_window'`."""
+    overlay.check_abort()
+    if not any([app, url, title_contains]):
+        raise ValueError("Provide at least one of app, url, or title_contains")
+
+    found: list[dict[str, Any]] = []
+    if title_contains:
+        found = uia.list_windows(only_visible=True, title_contains=title_contains)
+    elif app:
+        running = apps.list_apps(query=app, running_only=True)
+        for item in running:
+            if item.get("windows"):
+                found = [
+                    w
+                    for w in uia.list_windows(only_visible=True)
+                    if w["hwnd"] == item["windows"][0]["hwnd"]
+                ]
+                if found:
+                    break
+
+    launched = False
+    launch_info: dict[str, Any] | None = None
+    if not found or url:
+        if url:
+            launch_info = desktop_open_url(url=url, app=app or "chrome")
+            launched = True
+            wait_title = title_contains or ("Chrome" if (app or "chrome").lower() == "chrome" else "")
+        elif app:
+            launch_info = apps.launch_app(app=app, args=args)
+            launched = True
+            wait_title = title_contains or app.split(".")[0]
+        else:
+            wait_title = title_contains or ""
+
+        deadline = time.perf_counter() + max(0.2, min(timeout_ms, 20000) / 1000.0)
+        while time.perf_counter() < deadline:
+            overlay.check_abort()
+            if wait_title:
+                found = uia.list_windows(only_visible=True, title_contains=wait_title)
+            if not found and app and not url:
+                running = apps.list_apps(query=app, running_only=True)
+                for item in running:
+                    if item.get("windows"):
+                        found = [
+                            w
+                            for w in uia.list_windows(only_visible=True)
+                            if w["hwnd"] == item["windows"][0]["hwnd"]
+                        ]
+                        if found:
+                            break
+            if found:
+                break
+            overlay.interruptible_sleep(0.1)
+
+    if not found:
+        raise LookupError(f"Window not found after ensure_window (app={app!r}, title={title_contains!r})")
+
+    target_hwnd = int(found[0]["hwnd"])
+    _check_hwnd_process(target_hwnd)
+    res: dict[str, Any] = {
+        "hwnd": target_hwnd,
+        "title": found[0].get("title", ""),
+        "process": found[0].get("process", ""),
+        "launched": launched,
+    }
+    if launch_info:
+        res["launch_info"] = launch_info
+
+    if arrange:
+        res["arrange"] = uia.arrange_workspace(
+            target_hwnd=target_hwnd,
+            chat_side=chat_side,
+            chat_ratio=chat_ratio,
+            chat_monitor_id=chat_monitor_id,
+            target_monitor_id=target_monitor_id,
+        )
+    else:
+        res["focus"] = uia.focus_window(target_hwnd)
+
+    if include_state:
+        res["state"] = uia.get_window_state(hwnd=target_hwnd, include_tree=True, include_ocr=False)
+    return res
+
+
+@mcp.tool()
+def desktop_ensure_window(
+    app: str | None = None,
+    url: str | None = None,
+    title_contains: str | None = None,
+    args: str | None = None,
+    arrange: bool = True,
+    chat_side: str = "left",
+    chat_ratio: float = 0.30,
+    chat_monitor_id: int | None = None,
+    target_monitor_id: int | None = None,
+    include_state: bool = True,
+    timeout_ms: int = 8000,
+) -> dict[str, Any]:
+    """Idempotently find or launch `app`/`url`, wait for window, arrange beside chat, and return HWND + state."""
+    audit_action("desktop_ensure_window", {"app": app, "url": url, "title_contains": title_contains})
+    if is_dry_run():
+        overlay.check_abort()
+        return {"dry_run": True, "app": app, "url": url, "title_contains": title_contains}
+    with overlay.overlay_operation(f"Окно: {title_contains or app or url}"):
+        return _ensure_window_impl(
+            app=app,
+            url=url,
+            title_contains=title_contains,
+            args=args,
+            arrange=arrange,
+            chat_side=chat_side,
+            chat_ratio=chat_ratio,
+            chat_monitor_id=chat_monitor_id,
+            target_monitor_id=target_monitor_id,
+            include_state=include_state,
+            timeout_ms=timeout_ms,
+        )
+
+
+@mcp.tool()
+def desktop_scroll_until(
+    text: str | None = None,
+    template_path: str | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    clicks_per_step: int = -5,
+    max_scrolls: int = 10,
+    settle_ms: int = 180,
+    horizontal: bool = False,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    click: bool = False,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    capture_occluded: bool = False,
+) -> dict[str, Any]:
+    """Scroll repeatedly until `text` (OCR) or `template_path` (image) is found, optionally clicking it."""
+    if not text and not template_path:
+        raise ValueError("Provide either text or template_path")
+    if hwnd is not None:
+        _check_hwnd_process(hwnd)
+    if is_dry_run():
+        overlay.check_abort()
+        return {"dry_run": True, "text": text, "template_path": template_path, "max_scrolls": max_scrolls}
+    with overlay.overlay_operation(f"Прокрутка до: {text or template_path}", hwnd=hwnd):
+        if template_path:
+            res = screen.scroll_until_image(
+                template_path=template_path,
+                x=x,
+                y=y,
+                clicks_per_step=clicks_per_step,
+                max_scrolls=max_scrolls,
+                settle_ms=settle_ms,
+                horizontal=horizontal,
+                hwnd=hwnd,
+                monitor_id=monitor_id,
+                capture_occluded=capture_occluded,
+                click=False,
+                offset_x=offset_x,
+                offset_y=offset_y,
+            )
+        else:
+            res = ocr.scroll_until_text(
+                text=str(text),
+                x=x,
+                y=y,
+                clicks_per_step=clicks_per_step,
+                max_scrolls=max_scrolls,
+                settle_ms=settle_ms,
+                horizontal=horizontal,
+                hwnd=hwnd,
+                monitor_id=monitor_id,
+                capture_occluded=capture_occluded,
+                click=False,
+                offset_x=offset_x,
+                offset_y=offset_y,
+            )
+        if click and res.get("found"):
+            check_point_allowed(res["x"], res["y"])
+            res.update(input_ctrl.mouse_click(x=res["x"], y=res["y"]))
+        return res
+
+
+@mcp.tool()
+def desktop_handle_file_dialog(
+    path: str,
+    hwnd: int | None = None,
+    submit: bool = True,
+    timeout_ms: int = 4000,
+) -> dict[str, Any]:
+    """Fill a native Windows Open/Save file dialog (#32770) with `path` and optionally submit."""
+    if hwnd is not None:
+        _check_hwnd_process(hwnd)
+    audit_action("desktop_handle_file_dialog", {"path": path, "hwnd": hwnd, "submit": submit})
+    if is_dry_run():
+        overlay.check_abort()
+        return {"dry_run": True, "path": path, "hwnd": hwnd, "submit": submit}
+    with overlay.overlay_operation(f"Диалог файла: {os.path.basename(path)}", hwnd=hwnd):
+        return uia.handle_file_dialog(path=path, hwnd=hwnd, submit=submit, timeout_ms=timeout_ms)
+
+
+@mcp.tool()
+def desktop_macro(
+    action: str = "list",
+    name: str | None = None,
+    actions: list[dict[str, Any]] | None = None,
+    params: dict[str, Any] | None = None,
+    description: str = "",
+    capture_after: bool = False,
+) -> Any:
+    """Manage or execute saved parameterized batch macros: 'list', 'save', 'delete', or 'run'."""
+    act = action.lower().strip()
+    if act == "list":
+        return {"macros": macros.list_macros()}
+    if act == "save":
+        if not name or not actions:
+            raise ValueError("name and actions are required for action='save'")
+        return macros.save_macro(name=name, actions=actions, description=description)
+    if act == "delete":
+        if not name:
+            raise ValueError("name is required for action='delete'")
+        return macros.delete_macro(name=name)
+    if act == "run":
+        if not name:
+            raise ValueError("name is required for action='run'")
+        expanded = macros.render_macro_actions(name=name, params=params)
+        return desktop_batch(actions=expanded, capture_after=capture_after)
+    raise ValueError("action must be 'list', 'save', 'delete', or 'run'")
 
 
 @mcp.tool()
@@ -646,9 +900,11 @@ def _execute_click(
     ocr_cache_key: int | None = None,
     activate_window: bool = True,
     modifiers: list[str] | None = None,
+    offset_x: int = 0,
+    offset_y: int = 0,
     dry: bool = False,
 ) -> dict[str, Any]:
-    """Shared click resolver supporting absolute, window-relative, element_index, ocr_index, and modifiers."""
+    """Shared click resolver supporting absolute, window-relative, element_index, ocr_index, offsets, and modifiers."""
     if hwnd is not None:
         _check_hwnd_process(hwnd)
     else:
@@ -667,6 +923,8 @@ def _execute_click(
             "element_index": element_index,
             "ocr_index": ocr_index,
             "modifiers": modifiers,
+            "offset_x": offset_x,
+            "offset_y": offset_y,
         }
 
     if hwnd is not None and activate_window:
@@ -677,16 +935,19 @@ def _execute_click(
             raise ValueError("hwnd is required when clicking by element_index")
         elem = uia.get_cached_element(hwnd, element_index)
         c = elem["center"]
-        check_point_allowed(c["x"], c["y"])
-        if modifiers:
-            res = input_ctrl.mouse_click(
-                x=c["x"],
-                y=c["y"],
-                button=button,
-                clicks=clicks,
-                interval_ms=interval_ms,
-                modifiers=modifiers,
-            )
+        tx, ty = int(c["x"]) + int(offset_x), int(c["y"]) + int(offset_y)
+        check_point_allowed(tx, ty)
+        if modifiers or offset_x or offset_y:
+            click_kw: dict[str, Any] = {
+                "x": tx,
+                "y": ty,
+                "button": button,
+                "clicks": clicks,
+                "interval_ms": interval_ms,
+            }
+            if modifiers:
+                click_kw["modifiers"] = modifiers
+            res = input_ctrl.mouse_click(**click_kw)
             return {"element_index": element_index, "name": elem["name"], **res}
         return uia.click_by_index(
             hwnd=hwnd,
@@ -698,8 +959,9 @@ def _execute_click(
     if ocr_index is not None:
         cache_key = ocr_cache_key if ocr_cache_key is not None else (hwnd if hwnd is not None else 0)
         tx, ty = ocr.get_cached_ocr_point(cache_key=cache_key, ocr_index=ocr_index)
+        tx, ty = tx + int(offset_x), ty + int(offset_y)
         check_point_allowed(tx, ty)
-        click_kw: dict[str, Any] = {"x": tx, "y": ty, "button": button, "clicks": clicks, "interval_ms": interval_ms}
+        click_kw = {"x": tx, "y": ty, "button": button, "clicks": clicks, "interval_ms": interval_ms}
         if modifiers:
             click_kw["modifiers"] = modifiers
         res = input_ctrl.mouse_click(**click_kw)
@@ -711,6 +973,9 @@ def _execute_click(
         left, top, _r, _b = get_window_rect(hwnd)
         tx = left + tx
         ty = top + ty
+    if tx is not None and ty is not None:
+        tx += int(offset_x)
+        ty += int(offset_y)
 
     check_point_allowed(tx, ty)
     click_kw = {"x": tx, "y": ty, "button": button, "clicks": clicks, "interval_ms": interval_ms}
@@ -733,8 +998,10 @@ def desktop_mouse_click(
     ocr_cache_key: int | None = None,
     activate_window: bool = True,
     modifiers: list[str] | None = None,
+    offset_x: int = 0,
+    offset_y: int = 0,
 ) -> dict[str, Any]:
-    """Click mouse at (x, y), window-relative (hwnd + relative=True), element_index, or ocr_index (supports modifiers)."""
+    """Click mouse at (x, y), window-relative, element_index, or ocr_index (supports offset_x/offset_y & modifiers)."""
     audit_action(
         "desktop_mouse_click",
         {
@@ -747,6 +1014,8 @@ def desktop_mouse_click(
             "element_index": element_index,
             "ocr_index": ocr_index,
             "modifiers": modifiers,
+            "offset_x": offset_x,
+            "offset_y": offset_y,
         },
     )
     with overlay.overlay_operation("Клик мышью", hwnd=hwnd):
@@ -763,6 +1032,8 @@ def desktop_mouse_click(
             ocr_cache_key=ocr_cache_key,
             activate_window=activate_window,
             modifiers=modifiers,
+            offset_x=offset_x,
+            offset_y=offset_y,
             dry=is_dry_run(),
         )
 
@@ -1075,6 +1346,73 @@ def _evaluate_step_condition(step: dict[str, Any], monitor_id: int) -> tuple[boo
     return True, None
 
 
+_VAR_EXPR_RE = re.compile(
+    r"^\$([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+|\[\d+\])*)\s*(?:([+-])\s*(\d+))?$"
+)
+
+
+def _lookup_ctx_path(path: str, ctx: dict[str, Any]) -> Any:
+    parts = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\[\d+\]", path)
+    cur: Any = ctx
+    for p in parts:
+        if p.startswith("["):
+            cur = cur[int(p[1:-1])]
+        else:
+            cur = cur[p]
+    return cur
+
+
+def _resolve_batch_vars(obj: Any, ctx: dict[str, Any], dry: bool = False) -> Any:
+    """Resolve `$var.path` and `$var + N` step references inside batch step arguments."""
+    if isinstance(obj, str):
+        stripped = obj.strip()
+        m = _VAR_EXPR_RE.match(stripped)
+        if m:
+            try:
+                val = _lookup_ctx_path(m.group(1), ctx)
+            except (KeyError, IndexError, TypeError):
+                if dry:
+                    return obj
+                raise
+            if m.group(2) and m.group(3):
+                delta = int(m.group(3))
+                val = int(val) + (delta if m.group(2) == "+" else -delta)
+            return val
+        return obj
+    if isinstance(obj, list):
+        return [_resolve_batch_vars(item, ctx, dry=dry) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _resolve_batch_vars(v, ctx, dry=dry) for k, v in obj.items()}
+    return obj
+
+
+def _update_batch_ctx(step: dict[str, Any], res: Any, ctx: dict[str, Any]) -> None:
+    """Populate automatic context aliases (`$last_hwnd`, `$last_dialog`, `$last_x`, `$last_y`) & `save_as`."""
+    alias = step.get("save_as")
+    if alias:
+        ctx[str(alias)] = res
+    if not isinstance(res, dict):
+        return
+    if "hwnd" in res and res["hwnd"]:
+        ctx["last_hwnd"] = int(res["hwnd"])
+    elif isinstance(res.get("target_window"), dict) and res["target_window"].get("hwnd"):
+        ctx["last_hwnd"] = int(res["target_window"]["hwnd"])
+    elif isinstance(res.get("windows"), list) and res["windows"]:
+        ctx["last_hwnd"] = int(res["windows"][0]["hwnd"])
+    elif isinstance(res.get("dialogs"), list) and res["dialogs"]:
+        ctx["last_dialog"] = int(res["dialogs"][0]["hwnd"])
+        ctx["last_hwnd"] = int(res["dialogs"][0]["hwnd"])
+    elif "dialog_hwnd" in res and res["dialog_hwnd"]:
+        ctx["last_dialog"] = int(res["dialog_hwnd"])
+
+    if "x" in res and "y" in res and res["x"] is not None and res["y"] is not None:
+        ctx["last_x"] = int(res["x"])
+        ctx["last_y"] = int(res["y"])
+    elif isinstance(res.get("best"), dict) and "x" in res["best"]:
+        ctx["last_x"] = int(res["best"]["x"])
+        ctx["last_y"] = int(res["best"]["y"])
+
+
 def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bool) -> Any:
     """Dispatch a single step inside `desktop_batch` cleanly."""
     if act == "launch_app":
@@ -1083,6 +1421,23 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
         if dry:
             return {"dry_run": True, "app": app_name, "args": app_args}
         return apps.launch_app(app=app_name, args=str(app_args) if app_args is not None else None)
+
+    if act == "ensure_window":
+        if dry:
+            return {"dry_run": True, "app": step.get("app"), "url": step.get("url"), "title_contains": step.get("title_contains")}
+        return _ensure_window_impl(
+            app=step.get("app"),
+            url=step.get("url"),
+            title_contains=step.get("title_contains"),
+            args=step.get("args"),
+            arrange=bool(step.get("arrange", True)),
+            chat_side=str(step.get("chat_side", "left")),
+            chat_ratio=float(step.get("chat_ratio", 0.30)),
+            chat_monitor_id=int(step["chat_monitor_id"]) if step.get("chat_monitor_id") is not None else None,
+            target_monitor_id=int(step["target_monitor_id"]) if step.get("target_monitor_id") is not None else None,
+            include_state=bool(step.get("include_state", True)),
+            timeout_ms=int(step.get("timeout_ms", 8000)),
+        )
 
     if act == "arrange_workspace":
         t_hwnd = int(step["target_hwnd"]) if step.get("target_hwnd") is not None else None
@@ -1095,6 +1450,8 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             chat_side=str(step.get("chat_side", "left")),
             chat_ratio=float(step.get("chat_ratio", 0.30)),
             keep_chat_topmost=bool(step.get("keep_chat_topmost", False)),
+            chat_monitor_id=int(step["chat_monitor_id"]) if step.get("chat_monitor_id") is not None else None,
+            target_monitor_id=int(step["target_monitor_id"]) if step.get("target_monitor_id") is not None else None,
         )
 
     if act == "focus_window":
@@ -1137,6 +1494,8 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             ocr_cache_key=int(step["ocr_cache_key"]) if step.get("ocr_cache_key") is not None else None,
             activate_window=bool(step.get("activate_window", True)),
             modifiers=[str(m) for m in step["modifiers"]] if step.get("modifiers") else None,
+            offset_x=int(step.get("offset_x", 0)),
+            offset_y=int(step.get("offset_y", 0)),
             dry=dry,
         )
 
@@ -1156,17 +1515,21 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             index=int(step.get("index", 0)),
             capture_occluded=bool(step.get("capture_occluded", False)),
         )
-        check_point_allowed(found_pt["x"], found_pt["y"])
+        tx = int(found_pt["x"]) + int(step.get("offset_x", 0))
+        ty = int(found_pt["y"]) + int(step.get("offset_y", 0))
+        check_point_allowed(tx, ty)
         if hwnd_opt is not None and bool(step.get("activate_window", True)):
             uia.focus_window(hwnd_opt)
-        clicked = input_ctrl.mouse_click(
-            x=found_pt["x"],
-            y=found_pt["y"],
-            button=str(step.get("button", "left")),
-            clicks=int(step.get("clicks", 1)),
-            interval_ms=int(step.get("interval_ms", 25)),
-            modifiers=[str(m) for m in step["modifiers"]] if step.get("modifiers") else None,
-        )
+        click_kw: dict[str, Any] = {
+            "x": tx,
+            "y": ty,
+            "button": str(step.get("button", "left")),
+            "clicks": int(step.get("clicks", 1)),
+            "interval_ms": int(step.get("interval_ms", 25)),
+        }
+        if step.get("modifiers"):
+            click_kw["modifiers"] = [str(m) for m in step["modifiers"]]
+        clicked = input_ctrl.mouse_click(**click_kw)
         return {**found_pt, **clicked}
 
     if act == "click_image":
@@ -1188,17 +1551,21 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
         if not res_img["found"]:
             raise LookupError(f"Template image {tpl!r} not found above threshold={step.get('threshold', 0.88)}")
         hit = res_img["best"]
-        check_point_allowed(hit["x"], hit["y"])
+        tx = int(hit["x"]) + int(step.get("offset_x", 0))
+        ty = int(hit["y"]) + int(step.get("offset_y", 0))
+        check_point_allowed(tx, ty)
         if hwnd_opt is not None and bool(step.get("activate_window", True)):
             uia.focus_window(hwnd_opt)
-        clicked = input_ctrl.mouse_click(
-            x=hit["x"],
-            y=hit["y"],
-            button=str(step.get("button", "left")),
-            clicks=int(step.get("clicks", 1)),
-            interval_ms=int(step.get("interval_ms", 25)),
-            modifiers=[str(m) for m in step["modifiers"]] if step.get("modifiers") else None,
-        )
+        click_kw = {
+            "x": tx,
+            "y": ty,
+            "button": str(step.get("button", "left")),
+            "clicks": int(step.get("clicks", 1)),
+            "interval_ms": int(step.get("interval_ms", 25)),
+        }
+        if step.get("modifiers"):
+            click_kw["modifiers"] = [str(m) for m in step["modifiers"]]
+        clicked = input_ctrl.mouse_click(**click_kw)
         return {**hit, **clicked}
 
     if act in {"hover", "mouse_down", "mouse_up"}:
@@ -1509,12 +1876,100 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             capture_occluded=bool(step.get("capture_occluded", False)),
         )
 
+    if act == "wait_content_ready":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "ready": True, "hwnd": hwnd_opt}
+        return screen.wait_content_ready(
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=step.get("region"),
+            hwnd=hwnd_opt,
+            timeout_ms=int(step.get("timeout_ms", 8000)),
+            stable_ms=int(step.get("stable_ms", 350)),
+            poll_ms=int(step.get("poll_ms", 120)),
+            min_std=float(step.get("min_std", 6.0)),
+            any_text=[str(t) for t in step["any_text"]] if step.get("any_text") else None,
+            capture_occluded=bool(step.get("capture_occluded", False)),
+        )
+
+    if act == "scroll_until_text":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "text": str(step["text"]), "hwnd": hwnd_opt}
+        res_s = ocr.scroll_until_text(
+            text=str(step["text"]),
+            x=int(step["x"]) if step.get("x") is not None else None,
+            y=int(step["y"]) if step.get("y") is not None else None,
+            clicks_per_step=int(step.get("clicks_per_step", -5)),
+            max_scrolls=int(step.get("max_scrolls", 10)),
+            settle_ms=int(step.get("settle_ms", 180)),
+            horizontal=bool(step.get("horizontal", False)),
+            hwnd=hwnd_opt,
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            language=step.get("language"),
+            match_case=bool(step.get("match_case", False)),
+            capture_occluded=bool(step.get("capture_occluded", False)),
+            click=False,
+            offset_x=int(step.get("offset_x", 0)),
+            offset_y=int(step.get("offset_y", 0)),
+        )
+        if bool(step.get("click", False)) and res_s.get("found"):
+            check_point_allowed(res_s["x"], res_s["y"])
+            res_s.update(input_ctrl.mouse_click(x=res_s["x"], y=res_s["y"]))
+        return res_s
+
+    if act == "scroll_until_image":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "template_path": str(step["template_path"]), "hwnd": hwnd_opt}
+        res_i = screen.scroll_until_image(
+            template_path=str(step["template_path"]),
+            x=int(step["x"]) if step.get("x") is not None else None,
+            y=int(step["y"]) if step.get("y") is not None else None,
+            clicks_per_step=int(step.get("clicks_per_step", -5)),
+            max_scrolls=int(step.get("max_scrolls", 10)),
+            settle_ms=int(step.get("settle_ms", 180)),
+            horizontal=bool(step.get("horizontal", False)),
+            hwnd=hwnd_opt,
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            threshold=float(step.get("threshold", 0.88)),
+            grayscale=bool(step.get("grayscale", True)),
+            capture_occluded=bool(step.get("capture_occluded", False)),
+            click=False,
+            offset_x=int(step.get("offset_x", 0)),
+            offset_y=int(step.get("offset_y", 0)),
+        )
+        if bool(step.get("click", False)) and res_i.get("found"):
+            check_point_allowed(res_i["x"], res_i["y"])
+            res_i.update(input_ctrl.mouse_click(x=res_i["x"], y=res_i["y"]))
+        return res_i
+
+    if act == "handle_file_dialog":
+        hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+        if hwnd_opt is not None:
+            _check_hwnd_process(hwnd_opt)
+        if dry:
+            return {"dry_run": True, "path": str(step["path"]), "hwnd": hwnd_opt}
+        return uia.handle_file_dialog(
+            path=str(step["path"]),
+            hwnd=hwnd_opt,
+            submit=bool(step.get("submit", True)),
+            timeout_ms=int(step.get("timeout_ms", 4000)),
+        )
+
     raise ValueError(f"Unsupported batch action: {act!r}")
 
 
 _NO_DELAY_BATCH_ACTS = {
     "wait",
     "wait_stable",
+    "wait_content_ready",
     "wait_window",
     "wait_window_closed",
     "wait_text",
@@ -1523,6 +1978,7 @@ _NO_DELAY_BATCH_ACTS = {
     "wait_cursor_idle",
     "wait_pixel",
     "wait_dialog",
+    "ensure_window",
     "ocr",
     "ocr_near",
     "window_state",
@@ -1543,14 +1999,14 @@ def desktop_batch(
     save_path: str | None = None,
     return_image: bool = True,
 ) -> list[TextContent | ImageContent]:
-    """Execute multiple desktop actions in a single MCP call with conditions, retries, diffs, and per-step timing.
+    """Execute multiple desktop actions in a single MCP call with step variables ($last_hwnd, $last_x/y), offsets, conditions, and timing.
 
     Supported `"action"` values:
-    - Apps & Windows: `launch_app`, `arrange_workspace`, `focus_window`, `window_state`, `open_url`, `wait_dialog`
-    - Mouse & Keyboard: `click` (x/y, hwnd+relative, element_index, ocr_index, modifiers), `click_text`, `click_image`, `hover`, `mouse_down`, `mouse_up`, `move`, `drag`, `scroll`, `type` (`paste`), `hotkey`, `set_keyboard_layout`
+    - Apps & Windows: `ensure_window`, `launch_app`, `arrange_workspace`, `focus_window`, `window_state`, `open_url`, `wait_dialog`, `handle_file_dialog`
+    - Mouse & Keyboard: `click` (x/y, hwnd+relative, element_index, ocr_index, offset_x/y, modifiers), `click_text`, `click_image`, `hover`, `mouse_down`, `mouse_up`, `move`, `drag`, `scroll`, `scroll_until_text`, `scroll_until_image`, `type` (`paste`), `hotkey`, `set_keyboard_layout`
     - UIA & Screen/OCR: `uia_invoke` (supports `element_index`), `uia_set_value`, `uia_set_by_index`, `uia_read`, `uia_scroll`, `ocr` (`compact`, `capture_occluded`, `diff_from_previous`), `ocr_near`
-    - Waits: `wait`, `wait_stable`, `wait_window`, `wait_window_closed`, `wait_text`, `wait_text_gone`, `wait_image`, `wait_cursor_idle`, `wait_pixel`
-    - Step controls: `optional: true`, `retries: N`, `retry_delay_ms: M`, `if_text_exists`, `if_text_missing`, `if_window_exists`, `if_window_missing`
+    - Waits: `wait`, `wait_stable`, `wait_content_ready`, `wait_window`, `wait_window_closed`, `wait_text`, `wait_text_gone`, `wait_image`, `wait_cursor_idle`, `wait_pixel`
+    - Variables & Controls: `save_as`, `$last_hwnd`, `$last_dialog`, `$last_x`, `$last_y`, `$alias.field + N`, `optional: true`, `retries: N`, `if_text_exists`, `if_window_exists`
     """
     if not actions:
         raise ValueError("actions must not be empty")
@@ -1559,22 +2015,24 @@ def desktop_batch(
 
     dry = is_dry_run()
     results: list[dict[str, Any]] = []
+    ctx: dict[str, Any] = {}
     first_hwnd = next(
-        (int(s["hwnd"]) for s in actions if s.get("hwnd") is not None),
-        next((int(s["target_hwnd"]) for s in actions if s.get("target_hwnd") is not None), None),
+        (int(s["hwnd"]) for s in actions if isinstance(s.get("hwnd"), int)),
+        next((int(s["target_hwnd"]) for s in actions if isinstance(s.get("target_hwnd"), int)), None),
     )
 
     with overlay.overlay_operation(f"Пакет (0/{len(actions)})", hwnd=first_hwnd):
-        for idx, step in enumerate(actions):
+        for idx, raw_step in enumerate(actions):
             overlay.check_abort()
+            step = _resolve_batch_vars(raw_step, ctx, dry=dry)
             act = str(step.get("action", "")).lower().strip()
             if not act:
                 raise ValueError(f"Step {idx} is missing 'action'")
 
             step_hwnd = (
                 int(step["hwnd"])
-                if step.get("hwnd") is not None
-                else (int(step["target_hwnd"]) if step.get("target_hwnd") is not None else None)
+                if isinstance(step.get("hwnd"), int)
+                else (int(step["target_hwnd"]) if isinstance(step.get("target_hwnd"), int) else None)
             )
             overlay.update_overlay(message=f"Шаг {idx + 1}/{len(actions)}: {act}", hwnd=step_hwnd)
 
@@ -1614,6 +2072,7 @@ def desktop_batch(
                         break
                     raise
 
+            _update_batch_ctx(step, res, ctx)
             delay_ms = int(step.get("delay_ms", 5 if act not in _NO_DELAY_BATCH_ACTS else 0))
             if delay_ms > 0 and not dry:
                 overlay.interruptible_sleep(min(delay_ms, 2000) / 1000.0)

@@ -244,6 +244,10 @@ def test_stdio_end_to_end_handshake_and_tools() -> None:
                     "desktop_process_control",
                     "desktop_safety_policy",
                     "desktop_overlay",
+                    "desktop_ensure_window",
+                    "desktop_scroll_until",
+                    "desktop_handle_file_dialog",
+                    "desktop_macro",
                     "desktop_arrange_workspace",
                     "desktop_set_topmost",
                     "desktop_restore_layout",
@@ -942,3 +946,122 @@ def test_overlay_hook_filter_bitmap_and_esc_abort_latch(monkeypatch: pytest.Monk
     finally:
         ctrl.reset()
         ctrl.stop()
+
+
+def test_batch_vars_offsets_wait_content_scroll_dialog_and_macros(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from PIL import ImageDraw
+    from desktop_mcp import input_ctrl, macros, ocr
+
+    # 1. Batch step variables ($last_x + N, save_as, $last_hwnd) & offset_x/y
+    monkeypatch.setenv("DESKTOP_MCP_DRY_RUN", "0")
+    monkeypatch.setattr(server, "_check_hwnd_process", lambda _h: None)
+    monkeypatch.setattr(uia, "focus_window", lambda hwnd, restore_if_minimized=True: {"hwnd": hwnd, "focused": True})
+    monkeypatch.setattr(
+        uia,
+        "list_windows",
+        lambda only_visible=True, title_contains=None, **_kw: (
+            [{"hwnd": 777, "title": "TargetApp", "process": "app.exe", "width": 800, "height": 600}]
+            if title_contains == "TargetApp"
+            else []
+        ),
+    )
+    monkeypatch.setattr(
+        ocr,
+        "find_text_center",
+        lambda text, **_kw: {"text": text, "x": 500, "y": 300, "elapsed_ms": 5.0},
+    )
+    clicks: list[tuple[int | None, int | None]] = []
+    monkeypatch.setattr(
+        input_ctrl,
+        "mouse_click",
+        lambda x=None, y=None, button="left", clicks_cnt=1, **_kw: clicks.append((x, y))
+        or {"x": x, "y": y, "button": button},
+    )
+
+    async def _run_vars() -> None:
+        result = await server.mcp.call_tool(
+            "desktop_batch",
+            {
+                "actions": [
+                    {"action": "wait_window", "title_contains": "TargetApp", "save_as": "win"},
+                    {"action": "click_text", "hwnd": "$win.windows[0].hwnd", "text": "Amount", "offset_x": 150, "offset_y": 10},
+                    {"action": "click", "hwnd": "$last_hwnd", "x": "$last_x + 40", "y": "$last_y - 5"},
+                ]
+            },
+        )
+        blocks = getattr(result, "content", result)
+        if isinstance(blocks, tuple):
+            blocks = blocks[0]
+        payload = json.loads(blocks[0].text)
+        assert payload["steps_executed"] == 3
+        assert clicks == [(650, 310), (690, 305)]
+
+    asyncio.run(_run_vars())
+
+    # 2. wait_content_ready skips blank frame until real content appears
+    blank = PILImage.new("RGB", (200, 120), (255, 255, 255))
+    chart = PILImage.new("RGB", (200, 120), (255, 255, 255))
+    cd = ImageDraw.Draw(chart)
+    cd.rectangle((20, 20, 180, 100), fill=(10, 100, 200))
+    frames = [blank, chart, chart, chart]
+    monkeypatch.setattr(
+        screen,
+        "grab_window_or_screen",
+        lambda **_kw: (frames.pop(0) if len(frames) > 1 else frames[0], 0, 0, "mss"),
+    )
+    ready = screen.wait_content_ready(timeout_ms=1500, stable_ms=80, poll_ms=30, min_std=8.0)
+    assert ready["ready"] is True and ready["std_dev"] >= 8.0
+
+    # 3. scroll_until_text scrolls cleanly until found & clicks with offset
+    scroll_calls = {"n": 0}
+    monkeypatch.setattr(input_ctrl, "mouse_scroll", lambda **_kw: scroll_calls.__setitem__("n", scroll_calls["n"] + 1) or {})
+
+    def _find_after_two(text: str, **_kw):
+        if scroll_calls["n"] < 2:
+            raise LookupError("not visible yet")
+        return {"text": text, "x": 400, "y": 500, "elapsed_ms": 4.0}
+
+    monkeypatch.setattr(ocr, "find_text_center", _find_after_two)
+    sres = server.desktop_scroll_until(text="Target", max_scrolls=4, settle_ms=50, click=True, offset_x=25)
+    assert sres["found"] is True and sres["scrolls_done"] == 2
+    assert clicks[-1] == (425, 500)
+
+    # 4. Dual-monitor arrange_workspace
+    moved: list[tuple[int, int, int, int, int]] = []
+    monkeypatch.setattr(
+        uia,
+        "get_monitor_work_area",
+        lambda monitor_id=None, hwnd=None: (0, 0, 1920, 1040) if monitor_id == 1 else (1920, 0, 3840, 1040),
+    )
+    monkeypatch.setattr(uia, "find_antigravity_window", lambda: {"hwnd": 111, "process": "Antigravity.exe"})
+    monkeypatch.setattr(uia.user32, "IsWindow", lambda _h: 1)
+    monkeypatch.setattr(uia, "_save_window_state", lambda _h: None)
+    monkeypatch.setattr(uia, "get_window_title", lambda _h: "TargetApp")
+    monkeypatch.setattr(
+        uia,
+        "move_resize_window",
+        lambda hwnd, x, y, w, h, topmost=None, activate=False: moved.append((hwnd, x, y, w, h)),
+    )
+    arr = uia.arrange_workspace(target_hwnd=222, chat_monitor_id=1, target_monitor_id=2)
+    assert arr["chat_window"]["rect"] == {"left": 0, "top": 0, "width": 1920, "height": 1040}
+    assert arr["target_window"]["rect"] == {"left": 1920, "top": 0, "width": 1920, "height": 1040}
+    assert moved == [(111, 0, 0, 1920, 1040), (222, 1920, 0, 1920, 1040)]
+
+    # 5. Macro save / list / run (dry-run) / delete
+    macro_file = tmp_path / "macros.json"
+    monkeypatch.setenv("DESKTOP_MCP_MACROS_FILE", str(macro_file))
+    monkeypatch.setenv("DESKTOP_MCP_DRY_RUN", "1")
+    saved = server.desktop_macro(
+        action="save",
+        name="open_doc",
+        actions=[{"action": "wait", "ms": "${delay}"}],
+        description="Wait macro",
+    )
+    assert saved["saved"] is True
+    assert any(m["name"] == "open_doc" for m in server.desktop_macro(action="list")["macros"])
+    run_blocks = server.desktop_macro(action="run", name="open_doc", params={"delay": 120})
+    run_payload = json.loads(run_blocks[0].text)
+    assert run_payload["results"][0]["result"]["waited_ms"] == 120
+    assert server.desktop_macro(action="delete", name="open_doc")["deleted"] is True

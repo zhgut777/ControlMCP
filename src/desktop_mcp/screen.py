@@ -901,3 +901,135 @@ def wait_cursor_idle(
         if now >= deadline:
             return {"idle": False, "cursor": status, "elapsed_ms": round((now - start) * 1000)}
         interruptible_sleep(poll_s)
+
+
+def wait_content_ready(
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    hwnd: int | None = None,
+    timeout_ms: int = 8000,
+    stable_ms: int = 350,
+    poll_ms: int = 120,
+    min_std: float = 6.0,
+    noise_threshold: float = 0.004,
+    any_text: list[str] | None = None,
+    capture_occluded: bool = False,
+) -> dict[str, Any]:
+    """Wait until target region/window has non-blank visual content, settles, and optionally matches `any_text`."""
+    ensure_dpi_aware()
+    start = time.perf_counter()
+    deadline = start + max(0.1, min(timeout_ms, 25000) / 1000.0)
+    stable_s = max(0.08, min(stable_ms, 5000) / 1000.0)
+    poll_s = max(0.05, min(poll_ms, 1000) / 1000.0)
+
+    def _grab_thumb_and_std() -> tuple[Image.Image, float]:
+        img, _, _, _ = grab_window_or_screen(
+            monitor_id=monitor_id,
+            region=region,
+            hwnd=hwnd,
+            capture_occluded=capture_occluded,
+        )
+        thumb = img.resize((160, 90), Image.Resampling.BILINEAR)
+        std_val = float(np.std(np.asarray(thumb.convert("L"), dtype=np.float32)))
+        return thumb, std_val
+
+    prev_thumb, cur_std = _grab_thumb_and_std()
+    stable_since: float | None = time.perf_counter() if cur_std >= min_std else None
+
+    while True:
+        check_abort()
+        now = time.perf_counter()
+        if cur_std >= min_std and stable_since is not None and now - stable_since >= stable_s:
+            matched_text: str | None = None
+            if any_text:
+                from .ocr import ocr_screen
+
+                res_ocr = ocr_screen(
+                    monitor_id=monitor_id,
+                    region=region,
+                    hwnd=hwnd,
+                    compact=False,
+                    capture_occluded=capture_occluded,
+                )
+                hay_low = (res_ocr.get("text") or "").lower()
+                matched_text = next((t for t in any_text if t.lower() in hay_low), None)
+                if matched_text is None:
+                    stable_since = None
+                else:
+                    return {
+                        "ready": True,
+                        "std_dev": round(cur_std, 2),
+                        "matched_text": matched_text,
+                        "elapsed_ms": round((now - start) * 1000),
+                    }
+            else:
+                return {
+                    "ready": True,
+                    "std_dev": round(cur_std, 2),
+                    "elapsed_ms": round((now - start) * 1000),
+                }
+
+        if now >= deadline:
+            return {
+                "ready": False,
+                "std_dev": round(cur_std, 2),
+                "elapsed_ms": round((now - start) * 1000),
+            }
+        interruptible_sleep(poll_s)
+        curr_thumb, cur_std = _grab_thumb_and_std()
+        now = time.perf_counter()
+        if cur_std < min_std:
+            stable_since = None
+        else:
+            diff_ratio = _frame_changed_ratio(prev_thumb, curr_thumb)
+            if diff_ratio > noise_threshold or stable_since is None:
+                stable_since = now
+        prev_thumb = curr_thumb
+
+
+def scroll_until_image(
+    template_path: str,
+    x: int | None = None,
+    y: int | None = None,
+    clicks_per_step: int = -5,
+    max_scrolls: int = 10,
+    settle_ms: int = 180,
+    horizontal: bool = False,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    threshold: float = 0.88,
+    grayscale: bool = True,
+    capture_occluded: bool = False,
+    click: bool = False,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> dict[str, Any]:
+    """Scroll repeatedly until `template_path` appears on screen/window, optionally clicking it."""
+    from .input_ctrl import mouse_click, mouse_scroll
+
+    steps = max(1, min(int(max_scrolls), 30))
+    settle_s = max(0.05, min(int(settle_ms), 2000) / 1000.0)
+    for i in range(steps + 1):
+        check_abort()
+        res = find_image(
+            template_path=template_path,
+            hwnd=hwnd,
+            monitor_id=monitor_id,
+            region=region,
+            threshold=threshold,
+            max_results=1,
+            grayscale=grayscale,
+            capture_occluded=capture_occluded,
+        )
+        if res["found"]:
+            best = dict(res["best"])
+            tx, ty = int(best["x"]) + int(offset_x), int(best["y"]) + int(offset_y)
+            out: dict[str, Any] = {"found": True, "scrolls_done": i, **best, "x": tx, "y": ty}
+            if click:
+                out.update(mouse_click(x=tx, y=ty))
+            return out
+        if i < steps:
+            mouse_scroll(clicks=clicks_per_step, x=x, y=y, horizontal=horizontal)
+            interruptible_sleep(settle_s)
+    return {"found": False, "scrolls_done": steps}

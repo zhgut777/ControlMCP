@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+import threading
 import time
 from typing import Any
 
@@ -16,24 +16,59 @@ from winrt.windows.storage.streams import DataWriter
 from .overlay import interruptible_sleep
 from .screen import get_window_capture_region, grab_window_or_screen
 
-# Cache latest OCR line centers per target key (hwnd or 0 for full monitor)
+# Cache latest OCR line centers, engine instances, and persistent asyncio loop
 _OCR_CACHE: dict[int, list[dict[str, Any]]] = {}
 _PREV_COMPACT_TEXTS: dict[int, list[str]] = {}
+_ENGINE_CACHE: dict[str | None, OcrEngine] = {}
+_LOOP_LOCK = threading.Lock()
+_OCR_LOOP: asyncio.AbstractEventLoop | None = None
+_OCR_THREAD: threading.Thread | None = None
+
+
+def _get_ocr_loop() -> asyncio.AbstractEventLoop:
+    """Keep a single warm background event loop thread to avoid recreating WinRT/asyncio loops per OCR call."""
+    global _OCR_LOOP, _OCR_THREAD
+    if _OCR_LOOP is not None and _OCR_THREAD is not None and _OCR_THREAD.is_alive():
+        return _OCR_LOOP
+    with _LOOP_LOCK:
+        if _OCR_LOOP is not None and _OCR_THREAD is not None and _OCR_THREAD.is_alive():
+            return _OCR_LOOP
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        t = threading.Thread(target=_runner, name="ControlMCPOCR", daemon=True)
+        t.start()
+        ready.wait(timeout=1.0)
+        _OCR_LOOP = loop
+        _OCR_THREAD = t
+        return loop
 
 
 def _create_ocr_engine(language: str | None) -> OcrEngine:
-    if language:
-        lang = Language(language)
+    key = language.strip() if language else None
+    cached = _ENGINE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    if key:
+        lang = Language(key)
         if not OcrEngine.is_language_supported(lang):
-            raise ValueError(f"OCR language '{language}' is not installed in Windows")
+            raise ValueError(f"OCR language '{key}' is not installed in Windows")
         engine = OcrEngine.try_create_from_language(lang)
         if engine is None:
-            raise RuntimeError(f"Failed to initialize Windows OCR for '{language}'")
+            raise RuntimeError(f"Failed to initialize Windows OCR for '{key}'")
+        _ENGINE_CACHE[key] = engine
         return engine
 
     engine = OcrEngine.try_create_from_user_profile_languages()
     if engine is None:
         raise RuntimeError("No Windows OCR language pack available for user profile")
+    _ENGINE_CACHE[None] = engine
     return engine
 
 
@@ -67,12 +102,8 @@ async def _recognize_pil(img: Image.Image, language: str | None) -> tuple[str, l
 
 
 def _run_coro(coro: Any) -> Any:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    fut = asyncio.run_coroutine_threadsafe(coro, _get_ocr_loop())
+    return fut.result()
 
 
 def _diff_compact_lines(prev_texts: list[str], curr_lines: list[dict[str, Any]]) -> dict[str, Any]:
@@ -227,13 +258,34 @@ def ocr_near(
     else:
         raise ValueError("Provide either anchor_text or both x and y for ocr_near")
 
+    rx = max(20, min(int(radius_x), 2000))
+    ry = max(20, min(int(radius_y), 2000))
+    if not anchor_text and not capture_occluded:
+        # Grab only the tight region around (cx, cy) instead of capturing & cropping full screen
+        direct_reg = {"left": cx - rx, "top": cy - ry, "width": rx * 2, "height": ry * 2}
+        cropped, reg_ox, reg_oy, _ = grab_window_or_screen(
+            monitor_id=monitor_id,
+            region=direct_reg,
+            hwnd=hwnd,
+            capture_occluded=False,
+        )
+        res = ocr_image(
+            img=cropped,
+            origin_x=reg_ox,
+            origin_y=reg_oy,
+            language=language,
+            compact=compact,
+            cache_key=int(hwnd) if hwnd is not None else 0,
+        )
+        res["anchor"] = {"x": cx, "y": cy}
+        res["region"] = {**direct_reg, "left": reg_ox, "top": reg_oy}
+        return res
+
     img, origin_x, origin_y, _ = grab_window_or_screen(
         monitor_id=monitor_id,
         hwnd=hwnd,
         capture_occluded=capture_occluded,
     )
-    rx = max(20, min(int(radius_x), 2000))
-    ry = max(20, min(int(radius_y), 2000))
     crop_l = max(0, cx - rx - origin_x)
     crop_t = max(0, cy - ry - origin_y)
     crop_r = min(img.width, cx + rx - origin_x)
@@ -402,3 +454,53 @@ def wait_for_text_gone(
                 "elapsed_ms": round((time.perf_counter() - start) * 1000),
             }
         interruptible_sleep(poll_s)
+
+
+def scroll_until_text(
+    text: str,
+    x: int | None = None,
+    y: int | None = None,
+    clicks_per_step: int = -5,
+    max_scrolls: int = 10,
+    settle_ms: int = 180,
+    horizontal: bool = False,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    language: str | None = None,
+    match_case: bool = False,
+    capture_occluded: bool = False,
+    click: bool = False,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> dict[str, Any]:
+    """Scroll repeatedly until `text` becomes visible via OCR, optionally clicking it with optional offset."""
+    from .input_ctrl import mouse_click, mouse_scroll
+    from .overlay import check_abort
+
+    steps = max(1, min(int(max_scrolls), 30))
+    settle_s = max(0.05, min(int(settle_ms), 2000) / 1000.0)
+    for i in range(steps + 1):
+        check_abort()
+        try:
+            hit = find_text_center(
+                text=text,
+                hwnd=hwnd,
+                monitor_id=monitor_id,
+                region=region,
+                language=language,
+                match_case=match_case,
+                index=0,
+                capture_occluded=capture_occluded,
+            )
+            tx, ty = int(hit["x"]) + int(offset_x), int(hit["y"]) + int(offset_y)
+            out: dict[str, Any] = {"found": True, "scrolls_done": i, **hit, "x": tx, "y": ty}
+            if click:
+                out.update(mouse_click(x=tx, y=ty))
+            return out
+        except LookupError:
+            pass
+        if i < steps:
+            mouse_scroll(clicks=clicks_per_step, x=x, y=y, horizontal=horizontal)
+            interruptible_sleep(settle_s)
+    return {"found": False, "text": text, "scrolls_done": steps}
