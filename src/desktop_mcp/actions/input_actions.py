@@ -37,8 +37,17 @@ def _click_at(
 
 
 def _guard_click(p: dict[str, Any]) -> None:
+    if p.get("hwnd") is not None:
+        check_window_allowed(p["hwnd"])
     if not p.get("relative"):
         check_point_allowed(p.get("x"), p.get("y"))
+
+
+def _guard_optional_window(p: dict[str, Any]) -> None:
+    if p.get("hwnd") is not None:
+        check_window_allowed(p["hwnd"])
+    else:
+        check_window_process(None)
 
 
 @action("click", mutates=True, guard=_guard_click)
@@ -88,7 +97,7 @@ def click(
     return _click_at(x, y, button, clicks, interval_ms, modifiers)
 
 
-@action("click_text", mutates=True)
+@action("click_text", mutates=True, guard=_guard_optional_window)
 def click_text(
     text: str,
     hwnd: int | None = None,
@@ -106,7 +115,6 @@ def click_text(
     offset_x: int = 0,
     offset_y: int = 0,
 ) -> dict[str, Any]:
-    check_window_process(hwnd)
     if hwnd is not None and activate_window:
         uia.ensure_focus(hwnd)  # before reading, so another window cannot cover the target
     found = ocr.find_text_center(
@@ -125,7 +133,7 @@ def click_text(
     return {**found, **clicked}
 
 
-@action("click_image", mutates=True)
+@action("click_image", mutates=True, guard=_guard_optional_window)
 def click_image(
     template_path: str,
     hwnd: int | None = None,
@@ -142,7 +150,6 @@ def click_image(
     offset_x: int = 0,
     offset_y: int = 0,
 ) -> dict[str, Any]:
-    check_window_process(hwnd)
     if hwnd is not None and activate_window:
         uia.ensure_focus(hwnd)
     found = screen.find_image(

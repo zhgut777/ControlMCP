@@ -273,6 +273,7 @@ def test_log_audit_fixes_dialogs_batch_aliases_regions_errors_and_cache(
         lambda x1, y1, x2, y2, **_kw: drag_calls.append((x1, y1, x2, y2)) or {"from": [x1, y1], "to": [x2, y2]},
     )
     scroll_calls: list[tuple[int, bool]] = []
+    monkeypatch.setattr("desktop_mcp.actions.input_actions.get_cursor_pos", lambda: (500, 500))
     monkeypatch.setattr(
         input_ctrl,
         "mouse_scroll",

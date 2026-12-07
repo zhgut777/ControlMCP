@@ -256,7 +256,7 @@ def scroll_until_text(
     offset_x: int = 0,
     offset_y: int = 0,
 ) -> dict[str, Any]:
-    check_window_process(hwnd)
+    check_window_allowed(hwnd) if hwnd is not None else check_window_process(None)
     check_point_allowed(x, y)
     result = ocr.scroll_until_text(
         text=text,
@@ -298,7 +298,7 @@ def scroll_until_image(
     offset_x: int = 0,
     offset_y: int = 0,
 ) -> dict[str, Any]:
-    check_window_process(hwnd)
+    check_window_allowed(hwnd) if hwnd is not None else check_window_process(None)
     check_point_allowed(x, y)
     result = screen.scroll_until_image(
         template_path=template_path,

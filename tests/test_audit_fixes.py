@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+from pathlib import Path
 import time
 import tracemalloc
 
@@ -14,6 +15,7 @@ import pytest
 from desktop_mcp import apps, input_ctrl, macros, ocr, overlay, safety, screen, uia, winapi
 from desktop_mcp.actions import run
 from desktop_mcp.actions.batch import resolve_vars, run_batch
+from fakes import FakeMSS as _FakeMSS
 
 
 def _font(size: int) -> ImageFont.FreeTypeFont:
@@ -39,6 +41,17 @@ def test_open_url_never_goes_through_a_shell(monkeypatch: pytest.MonkeyPatch) ->
         run("open_url", url="https://example.com/ & calc")
 
 
+def _current_desktop_name() -> str:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+    buf = ctypes.create_unicode_buffer(256)
+    length = ctypes.c_uint()
+    if hdesk and user32.GetUserObjectInformationW(hdesk, 2, buf, 512, ctypes.byref(length)):
+        return buf.value
+    return ""
+
+
 def test_real_window_capture_by_every_method() -> None:
     tkinter = pytest.importorskip("tkinter")
     try:
@@ -54,9 +67,12 @@ def test_real_window_capture_by_every_method() -> None:
             root.update()
             time.sleep(0.03)
         hwnd = int(root.wm_frame(), 16)
+        desktop_name = _current_desktop_name()
         for grab in (screen._grab_window_printwindow, screen._grab_window_wgc):
             for _ in range(3):
                 result = grab(hwnd)
+                if result is None and grab is screen._grab_window_wgc and desktop_name != "Default":
+                    pytest.skip(f"WGC unavailable on isolated desktop {desktop_name!r}")
                 assert result is not None, grab.__name__
                 assert result[0].width >= 400 and result[0].height >= 200
     finally:
@@ -70,6 +86,7 @@ def test_capture_falls_back_when_a_method_raises(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(screen, "_grab_window_wgc", _boom)
     monkeypatch.setattr(screen, "_grab_window_printwindow", _boom)
     monkeypatch.setattr(screen, "get_window_capture_region", lambda _h: {"left": 0, "top": 0, "width": 8, "height": 8})
+    monkeypatch.setattr(screen.mss, "MSS", lambda: _FakeMSS(100, 100))
     assert screen.grab_window_or_screen(hwnd=1, capture_occluded=True)[3] == "mss"
 
 
@@ -305,3 +322,49 @@ def test_list_responses_are_small(monkeypatch: pytest.MonkeyPatch) -> None:
         text = content[0].text
         assert len(text) < 8000 and "\n" not in text
         json.loads(text)
+
+
+def test_click_rejects_protected_hwnd_before_focus(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    focus_calls: list[int] = []
+    monkeypatch.setattr(uia, "ensure_focus", lambda hwnd, **_kw: focus_calls.append(hwnd))
+    safety.configure_safety_policy(protected_hwnds=[123])
+
+    tpl = tmp_path / "tpl.png"
+    Image.new("RGB", (10, 10), (1, 2, 3)).save(tpl)
+
+    with pytest.raises(PermissionError, match="protected"):
+        run("click", hwnd=123, x=1000, y=1000)
+    with pytest.raises(PermissionError, match="protected"):
+        run("click_text", hwnd=123, text="Submit")
+    with pytest.raises(PermissionError, match="protected"):
+        run("click_image", hwnd=123, template_path=str(tpl))
+    assert focus_calls == []
+
+
+def test_wait_for_image_skips_unchanged_frames(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    tpl = tmp_path / "tpl.png"
+    Image.new("RGB", (20, 20), (10, 20, 30)).save(tpl)
+
+    blank = Image.new("RGB", (60, 40), (255, 255, 255))
+    target = Image.new("RGB", (60, 40), (255, 255, 255))
+    target.paste(Image.new("RGB", (20, 20), (10, 20, 30)), (15, 10))
+    frames = [blank, blank, blank, target]
+    idx = {"i": 0}
+
+    def _grab(**_kw):
+        i = min(idx["i"], len(frames) - 1)
+        idx["i"] += 1
+        return frames[i], 0, 0, "mss"
+
+    searches = {"n": 0}
+    orig_find = screen.find_image_in_pil
+
+    def _counting_find(**kw):
+        searches["n"] += 1
+        return orig_find(**kw)
+
+    monkeypatch.setattr(screen, "grab_window_or_screen", _grab)
+    monkeypatch.setattr(screen, "find_image_in_pil", _counting_find)
+    res = screen.wait_for_image(str(tpl), timeout_ms=2000, poll_ms=50, threshold=0.9)
+    assert res["found"] is True
+    assert searches["n"] == 2  # once for blank, skipped 2 duplicates, once for target

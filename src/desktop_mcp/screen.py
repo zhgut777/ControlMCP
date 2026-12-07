@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import hashlib
 import io
 from pathlib import Path
 import threading
@@ -929,6 +930,14 @@ def find_image_in_pil(
     }
 
 
+def _load_template_copy(template_path: str) -> Image.Image:
+    tpl_file = Path(template_path).expanduser()
+    if not tpl_file.exists():
+        raise FileNotFoundError(f"Template image not found: {tpl_file}")
+    with Image.open(tpl_file) as opened:
+        return opened.copy()
+
+
 def find_image(
     template_path: str,
     hwnd: int | None = None,
@@ -940,10 +949,7 @@ def find_image(
     capture_occluded: bool = False,
 ) -> dict[str, Any]:
     """Search the screen, monitor, or window for a template PNG/BMP/JPEG image."""
-    tpl_file = Path(template_path).expanduser()
-    if not tpl_file.exists():
-        raise FileNotFoundError(f"Template image not found: {tpl_file}")
-    tpl_img = Image.open(tpl_file)
+    tpl_img = _load_template_copy(template_path)
     hay_img, ox, oy, _method = grab_window_or_screen(
         monitor_id=monitor_id,
         region=region,
@@ -972,37 +978,39 @@ def wait_for_image(
     grayscale: bool = True,
     capture_occluded: bool = False,
 ) -> dict[str, Any]:
-    """Poll until `template_path` appears on screen or inside `hwnd`."""
-    tpl_file = Path(template_path).expanduser()
-    if not tpl_file.exists():
-        raise FileNotFoundError(f"Template image not found: {tpl_file}")
-    tpl_img = Image.open(tpl_file)
+    """Poll until `template_path` appears on screen or inside `hwnd`. Skips unchanged frames."""
+    tpl_img = _load_template_copy(template_path)
 
     deadline = time.perf_counter() + max(0.1, min(timeout_ms, 20000) / 1000.0)
     poll_s = max(0.05, min(poll_ms, 2000) / 1000.0)
     start = time.perf_counter()
+    last_digest: bytes | None = None
     while True:
+        check_abort()
         hay_img, ox, oy, _ = grab_window_or_screen(
             monitor_id=monitor_id,
             region=region,
             hwnd=hwnd,
             capture_occluded=capture_occluded,
         )
-        res = find_image_in_pil(
-            haystack_img=hay_img,
-            template_img=tpl_img,
-            origin_x=ox,
-            origin_y=oy,
-            threshold=threshold,
-            max_results=1,
-            grayscale=grayscale,
-        )
-        if res["found"]:
-            return {
-                "found": True,
-                **res["best"],
-                "elapsed_ms": round((time.perf_counter() - start) * 1000),
-            }
+        digest = hashlib.blake2b(hay_img.tobytes(), digest_size=16).digest()
+        if digest != last_digest:
+            res = find_image_in_pil(
+                haystack_img=hay_img,
+                template_img=tpl_img,
+                origin_x=ox,
+                origin_y=oy,
+                threshold=threshold,
+                max_results=1,
+                grayscale=grayscale,
+            )
+            if res["found"]:
+                return {
+                    "found": True,
+                    **res["best"],
+                    "elapsed_ms": round((time.perf_counter() - start) * 1000),
+                }
+            last_digest = digest
         if time.perf_counter() >= deadline:
             return {"found": False, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
         interruptible_sleep(poll_s)
