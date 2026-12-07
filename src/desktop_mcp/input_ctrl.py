@@ -74,26 +74,48 @@ VK_MAP: dict[str, int] = {
     "end": 0x23,
     "home": 0x24,
     "left": 0x25,
+    "arrowleft": 0x25,
+    "leftarrow": 0x25,
     "up": 0x26,
+    "arrowup": 0x26,
+    "uparrow": 0x26,
     "right": 0x27,
+    "arrowright": 0x27,
+    "rightarrow": 0x27,
     "down": 0x28,
+    "arrowdown": 0x28,
+    "downarrow": 0x28,
     "printscreen": 0x2C,
     "prtsc": 0x2C,
+    "snapshot": 0x2C,
     "insert": 0x2D,
     "ins": 0x2D,
     "delete": 0x2E,
     "del": 0x2E,
     "win": 0x5B,
     "lwin": 0x5B,
+    "meta": 0x5B,
+    "super": 0x5B,
     "rwin": 0x5C,
     "apps": 0x5D,
+    "contextmenu": 0x5D,
     "numlock": 0x90,
     "scrolllock": 0x91,
     "plus": 0xBB,
+    "equal": 0xBB,
+    "equals": 0xBB,
     "minus": 0xBD,
     "comma": 0xBC,
     "period": 0xBE,
+    "dot": 0xBE,
     "slash": 0xBF,
+    "backslash": 0xDC,
+    "semicolon": 0xBA,
+    "quote": 0xDE,
+    "grave": 0xC0,
+    "backtick": 0xC0,
+    "lbracket": 0xDB,
+    "rbracket": 0xDD,
 }
 
 for _i in range(1, 25):
@@ -212,8 +234,8 @@ def mouse_click(
     btn = button.lower().strip()
     if btn not in BUTTON_FLAGS:
         raise ValueError("button must be 'left', 'right', or 'middle'")
-    if clicks < 1 or clicks > 5:
-        raise ValueError("clicks must be between 1 and 5")
+    if clicks < 1 or clicks > 50:
+        raise ValueError("clicks must be between 1 and 50")
 
     down_flag, up_flag = BUTTON_FLAGS[btn]
     if x is not None and y is not None:
@@ -337,6 +359,10 @@ def resolve_vk(key: str) -> int:
     normalized = key.lower().strip()
     if normalized in VK_MAP:
         return VK_MAP[normalized]
+    # Normalize separator variants like 'page_up', 'page-down', 'caps_lock', 'arrow_up'
+    compact = normalized.replace("_", "").replace("-", "").replace(" ", "")
+    if compact in VK_MAP:
+        return VK_MAP[compact]
     if len(key) == 1:
         vk_scan = user32.VkKeyScanW(key)
         vk = vk_scan & 0xFF

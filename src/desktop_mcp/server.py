@@ -22,6 +22,8 @@ from .safety import (
     configure_safety_policy,
     get_safety_policy,
     is_dry_run,
+    log_tool_error,
+    read_recent_logs,
 )
 from .winapi import (
     ensure_dpi_aware,
@@ -1248,9 +1250,15 @@ def desktop_overlay(
 
 
 @mcp.tool()
+def desktop_get_logs(lines: int = 80, level: str | None = None) -> dict[str, Any]:
+    """Read recent lines from the ControlMCP rotating server log (~/.desktop_mcp/server.log)."""
+    return read_recent_logs(lines=lines, level=level)
+
+
+@mcp.tool()
 def desktop_wait(ms: int = 500) -> dict[str, int]:
-    """Pause execution for up to 10000 ms while waiting for UI updates (interruptible via physical ESC)."""
-    clamped = max(0, min(int(ms), 10000))
+    """Pause execution for up to 30000 ms while waiting for UI updates (interruptible via physical ESC)."""
+    clamped = max(0, min(int(ms), 30000))
     overlay.interruptible_sleep(clamped / 1000.0)
     return {"waited_ms": clamped}
 
@@ -1306,6 +1314,29 @@ def desktop_open_url(url: str, app: str = "chrome") -> dict[str, Any]:
     return {"opened": True, "url": clean, "app": app}
 
 
+def _extract_step_region(step: dict[str, Any]) -> dict[str, int] | None:
+    """Extract a screen region from either nested `region` or flat `left`/`top`/`width`/`height` step keys."""
+    reg = step.get("region")
+    if isinstance(reg, dict):
+        return {
+            "left": int(reg["left"]),
+            "top": int(reg["top"]),
+            "width": int(reg["width"]),
+            "height": int(reg["height"]),
+        }
+    coords = (step.get("left"), step.get("top"), step.get("width"), step.get("height"))
+    if any(v is not None for v in coords):
+        if None in coords:
+            raise ValueError("Provide all four of left, top, width, height when specifying a flat region")
+        return {
+            "left": int(coords[0]),
+            "top": int(coords[1]),
+            "width": int(coords[2]),
+            "height": int(coords[3]),
+        }
+    return None
+
+
 def _evaluate_step_condition(step: dict[str, Any], monitor_id: int) -> tuple[bool, str | None]:
     """Evaluate optional `if_*` step guards (`if_text_exists`, `if_text_missing`, `if_window_exists`, `if_window_missing`)."""
     if "if_window_exists" in step:
@@ -1318,6 +1349,7 @@ def _evaluate_step_condition(step: dict[str, Any], monitor_id: int) -> tuple[boo
             return False, f"if_window_missing({sub!r})=False"
 
     hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
+    step_region = _extract_step_region(step)
     if "if_text_exists" in step:
         txt = str(step["if_text_exists"])
         try:
@@ -1325,7 +1357,7 @@ def _evaluate_step_condition(step: dict[str, Any], monitor_id: int) -> tuple[boo
                 text=txt,
                 hwnd=hwnd_opt,
                 monitor_id=int(step.get("monitor_id", monitor_id)),
-                region=step.get("region"),
+                region=step_region,
                 capture_occluded=bool(step.get("capture_occluded", False)),
             )
         except LookupError:
@@ -1337,7 +1369,7 @@ def _evaluate_step_condition(step: dict[str, Any], monitor_id: int) -> tuple[boo
                 text=txt,
                 hwnd=hwnd_opt,
                 monitor_id=int(step.get("monitor_id", monitor_id)),
-                region=step.get("region"),
+                region=step_region,
                 capture_occluded=bool(step.get("capture_occluded", False)),
             )
             return False, f"if_text_missing({txt!r})=False"
@@ -1370,10 +1402,12 @@ def _resolve_batch_vars(obj: Any, ctx: dict[str, Any], dry: bool = False) -> Any
         if m:
             try:
                 val = _lookup_ctx_path(m.group(1), ctx)
-            except (KeyError, IndexError, TypeError):
+            except (KeyError, IndexError, TypeError) as exc:
                 if dry:
                     return obj
-                raise
+                raise KeyError(
+                    f"Batch variable '${m.group(1)}' could not be resolved ({exc}); available vars: {sorted(ctx.keys())}"
+                ) from exc
             if m.group(2) and m.group(3):
                 delta = int(m.group(3))
                 val = int(val) + (delta if m.group(2) == "+" else -delta)
@@ -1509,7 +1543,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             text=target_text,
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=step.get("region"),
+            region=_extract_step_region(step),
             language=step.get("language"),
             match_case=bool(step.get("match_case", False)),
             index=int(step.get("index", 0)),
@@ -1542,7 +1576,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             template_path=tpl,
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=step.get("region"),
+            region=_extract_step_region(step),
             threshold=float(step.get("threshold", 0.88)),
             max_results=1,
             grayscale=bool(step.get("grayscale", True)),
@@ -1589,7 +1623,13 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
 
     if act == "drag":
         _check_hwnd_process(None)
-        x1, y1, x2, y2 = int(step["x1"]), int(step["y1"]), int(step["x2"]), int(step["y2"])
+        rx1 = step.get("x1") if step.get("x1") is not None else (step.get("start_x") if step.get("start_x") is not None else step.get("from_x"))
+        ry1 = step.get("y1") if step.get("y1") is not None else (step.get("start_y") if step.get("start_y") is not None else step.get("from_y"))
+        rx2 = step.get("x2") if step.get("x2") is not None else (step.get("end_x") if step.get("end_x") is not None else step.get("to_x"))
+        ry2 = step.get("y2") if step.get("y2") is not None else (step.get("end_y") if step.get("end_y") is not None else step.get("to_y"))
+        if None in (rx1, ry1, rx2, ry2):
+            raise ValueError("drag requires x1/y1/x2/y2 (or start_x/start_y/end_x/end_y or from_x/from_y/to_x/to_y)")
+        x1, y1, x2, y2 = int(rx1), int(ry1), int(rx2), int(ry2)
         check_point_allowed(x1, y1)
         check_point_allowed(x2, y2)
         if dry:
@@ -1606,14 +1646,34 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
 
     if act == "scroll":
         _check_hwnd_process(None)
+        raw_clicks = (
+            step.get("clicks")
+            if step.get("clicks") is not None
+            else (step.get("delta") if step.get("delta") is not None else step.get("amount"))
+        )
+        if raw_clicks is None:
+            raise ValueError("scroll requires clicks (or delta / amount)")
+        clicks_val = int(raw_clicks)
+        horizontal = bool(step.get("horizontal", False))
+        direction = str(step.get("direction", "")).lower().strip()
+        if direction == "up":
+            clicks_val = abs(clicks_val)
+        elif direction == "down":
+            clicks_val = -abs(clicks_val)
+        elif direction == "right":
+            clicks_val = abs(clicks_val)
+            horizontal = True
+        elif direction == "left":
+            clicks_val = -abs(clicks_val)
+            horizontal = True
         if dry:
-            return {"dry_run": True, "clicks": int(step["clicks"])}
+            return {"dry_run": True, "clicks": clicks_val, "horizontal": horizontal}
         x, y = step.get("x"), step.get("y")
         return input_ctrl.mouse_scroll(
-            clicks=int(step["clicks"]),
+            clicks=clicks_val,
             x=int(x) if x is not None else None,
             y=int(y) if y is not None else None,
-            horizontal=bool(step.get("horizontal", False)),
+            horizontal=horizontal,
         )
 
     if act == "type":
@@ -1719,7 +1779,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
         )
 
     if act == "wait":
-        ms = max(0, min(int(step.get("ms", 200)), 10000))
+        ms = max(0, min(int(step.get("ms", 200)), 30000))
         if not dry:
             overlay.interruptible_sleep(ms / 1000.0)
         else:
@@ -1734,7 +1794,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             return {"dry_run": True, "stable": True, "hwnd": hwnd_opt}
         return screen.wait_until_stable(
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=step.get("region"),
+            region=_extract_step_region(step),
             hwnd=hwnd_opt,
             timeout_ms=int(step.get("timeout_ms", 5000)),
             stable_ms=int(step.get("stable_ms", 350)),
@@ -1775,7 +1835,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             text=target_text,
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=step.get("region"),
+            region=_extract_step_region(step),
             timeout_ms=int(step.get("timeout_ms", 8000)),
             poll_ms=int(step.get("poll_ms", 250)),
             match_case=bool(step.get("match_case", False)),
@@ -1793,7 +1853,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             template_path=tpl,
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=step.get("region"),
+            region=_extract_step_region(step),
             threshold=float(step.get("threshold", 0.88)),
             timeout_ms=int(step.get("timeout_ms", 8000)),
             poll_ms=int(step.get("poll_ms", 200)),
@@ -1845,10 +1905,10 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
         if hwnd_opt is not None:
             _check_hwnd_process(hwnd_opt)
         if dry:
-            return {"dry_run": True, "hwnd": hwnd_opt}
+            return {"dry_run": True, "hwnd": hwnd_opt, "region": _extract_step_region(step)}
         return ocr.ocr_screen(
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=step.get("region"),
+            region=_extract_step_region(step),
             hwnd=hwnd_opt,
             language=step.get("language"),
             include_words=bool(step.get("include_words", False)),
@@ -1884,7 +1944,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             return {"dry_run": True, "ready": True, "hwnd": hwnd_opt}
         return screen.wait_content_ready(
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=step.get("region"),
+            region=_extract_step_region(step),
             hwnd=hwnd_opt,
             timeout_ms=int(step.get("timeout_ms", 8000)),
             stable_ms=int(step.get("stable_ms", 350)),
@@ -2021,73 +2081,108 @@ def desktop_batch(
         next((int(s["target_hwnd"]) for s in actions if isinstance(s.get("target_hwnd"), int)), None),
     )
 
+    failed_info: dict[str, Any] | None = None
     with overlay.overlay_operation(f"Пакет (0/{len(actions)})", hwnd=first_hwnd):
         for idx, raw_step in enumerate(actions):
-            overlay.check_abort()
-            step = _resolve_batch_vars(raw_step, ctx, dry=dry)
-            act = str(step.get("action", "")).lower().strip()
-            if not act:
-                raise ValueError(f"Step {idx} is missing 'action'")
-
-            step_hwnd = (
-                int(step["hwnd"])
-                if isinstance(step.get("hwnd"), int)
-                else (int(step["target_hwnd"]) if isinstance(step.get("target_hwnd"), int) else None)
-            )
-            overlay.update_overlay(message=f"Шаг {idx + 1}/{len(actions)}: {act}", hwnd=step_hwnd)
-
+            act = str(raw_step.get("action", "")).lower().strip() if isinstance(raw_step, dict) else ""
             t_step = time.perf_counter()
-            if not dry:
-                cond_ok, reason = _evaluate_step_condition(step, monitor_id)
-                if not cond_ok:
-                    results.append(
-                        {
-                            "step": idx,
-                            "action": act,
-                            "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
-                            "result": {"skipped": True, "reason": reason},
-                        }
-                    )
-                    continue
-
-            optional = bool(step.get("optional", False))
-            retries = max(0, min(int(step.get("retries", 0)), 5))
-            retry_delay_s = max(0.05, min(int(step.get("retry_delay_ms", 200)), 2000) / 1000.0)
-
-            attempt = 0
-            while True:
+            try:
                 overlay.check_abort()
-                try:
-                    res = _execute_batch_step(act, step, monitor_id=monitor_id, dry=dry)
-                    break
-                except overlay.AutomationAbortedError:
-                    raise
-                except Exception as exc:
-                    if not dry and attempt < retries:
-                        attempt += 1
-                        overlay.interruptible_sleep(retry_delay_s)
+                step = _resolve_batch_vars(raw_step, ctx, dry=dry)
+                act = str(step.get("action", "")).lower().strip()
+                if not act:
+                    raise ValueError(f"Step {idx} is missing 'action'")
+
+                step_hwnd = (
+                    int(step["hwnd"])
+                    if isinstance(step.get("hwnd"), int)
+                    else (int(step["target_hwnd"]) if isinstance(step.get("target_hwnd"), int) else None)
+                )
+                overlay.update_overlay(message=f"Шаг {idx + 1}/{len(actions)}: {act}", hwnd=step_hwnd)
+
+                if not dry:
+                    cond_ok, reason = _evaluate_step_condition(step, monitor_id)
+                    if not cond_ok:
+                        results.append(
+                            {
+                                "step": idx,
+                                "action": act,
+                                "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                                "result": {"skipped": True, "reason": reason},
+                            }
+                        )
                         continue
-                    if optional:
-                        res = {"skipped": True, "error": str(exc), "attempts": attempt + 1}
+
+                optional = bool(step.get("optional", False))
+                retries = max(0, min(int(step.get("retries", 0)), 5))
+                retry_delay_s = max(0.05, min(int(step.get("retry_delay_ms", 200)), 2000) / 1000.0)
+
+                attempt = 0
+                while True:
+                    overlay.check_abort()
+                    try:
+                        res = _execute_batch_step(act, step, monitor_id=monitor_id, dry=dry)
                         break
-                    raise
+                    except overlay.AutomationAbortedError:
+                        raise
+                    except Exception as exc:
+                        if not dry and attempt < retries:
+                            attempt += 1
+                            overlay.interruptible_sleep(retry_delay_s)
+                            continue
+                        if optional:
+                            res = {"skipped": True, "error": str(exc), "attempts": attempt + 1}
+                            break
+                        raise
 
-            _update_batch_ctx(step, res, ctx)
-            delay_ms = int(step.get("delay_ms", 5 if act not in _NO_DELAY_BATCH_ACTS else 0))
-            if delay_ms > 0 and not dry:
-                overlay.interruptible_sleep(min(delay_ms, 2000) / 1000.0)
+                _update_batch_ctx(step, res, ctx)
+                delay_ms = int(step.get("delay_ms", 5 if act not in _NO_DELAY_BATCH_ACTS else 0))
+                if delay_ms > 0 and not dry:
+                    overlay.interruptible_sleep(min(delay_ms, 2000) / 1000.0)
 
-            results.append(
-                {
-                    "step": idx,
-                    "action": act,
+                results.append(
+                    {
+                        "step": idx,
+                        "action": act,
+                        "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
+                        "result": res,
+                    }
+                )
+            except Exception as exc:
+                is_aborted = isinstance(exc, overlay.AutomationAbortedError)
+                log_tool_error(
+                    "desktop_batch",
+                    exc,
+                    {"failed_step": idx, "failed_action": act, "steps_executed": len(results)},
+                )
+                failed_info = {
+                    "ok": False,
+                    "aborted": is_aborted,
+                    "failed_step": idx,
+                    "failed_action": act,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
                     "elapsed_ms": round((time.perf_counter() - t_step) * 1000, 1),
-                    "result": res,
                 }
-            )
+                break
 
-    audit_action("desktop_batch", {"steps": len(results), "capture_after": capture_after})
-    payload: dict[str, Any] = {"steps_executed": len(results), "results": results}
+    audit_action(
+        "desktop_batch",
+        {
+            "steps": len(results),
+            "capture_after": capture_after,
+            "ok": failed_info is None,
+            **({"failed_step": failed_info["failed_step"], "error_type": failed_info["error_type"]} if failed_info else {}),
+        },
+    )
+    payload: dict[str, Any] = {
+        "ok": failed_info is None,
+        "steps_executed": len(results),
+        "results": results,
+    }
+    if failed_info is not None:
+        payload.update(failed_info)
+        return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
 
     if not capture_after:
         return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]

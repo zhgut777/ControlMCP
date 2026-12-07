@@ -58,7 +58,21 @@ def _create_ocr_engine(language: str | None) -> OcrEngine:
     if key:
         lang = Language(key)
         if not OcrEngine.is_language_supported(lang):
-            raise ValueError(f"OCR language '{key}' is not installed in Windows")
+            # Resolve short/variant tags (e.g. 'en' -> 'en-US', 'ru-RU' -> 'ru') against installed packs
+            key_l = key.lower()
+            prefix = key_l.split("-")[0]
+            matched_lang = None
+            for avail in getattr(OcrEngine, "available_recognizer_languages", []) or []:
+                tag_l = str(avail.language_tag).lower()
+                if tag_l == key_l or tag_l.split("-")[0] == prefix:
+                    matched_lang = avail
+                    break
+            if matched_lang is None:
+                avail_tags = [str(a.language_tag) for a in (getattr(OcrEngine, "available_recognizer_languages", []) or [])]
+                raise ValueError(
+                    f"OCR language '{key}' is not installed in Windows (available: {avail_tags})"
+                )
+            lang = matched_lang
         engine = OcrEngine.try_create_from_language(lang)
         if engine is None:
             raise RuntimeError(f"Failed to initialize Windows OCR for '{key}'")

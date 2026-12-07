@@ -10,7 +10,7 @@ from typing import Any
 
 import uiautomation as auto
 
-from .overlay import interruptible_sleep
+from .overlay import check_abort, interruptible_sleep
 
 from .winapi import (
     GW_OWNER,
@@ -341,15 +341,22 @@ VALUE_CONTROL_TYPES = {
 }
 
 
-def _serialize_control(ctrl: auto.Control) -> dict[str, Any]:
+def _serialize_control(
+    ctrl: auto.Control,
+    *,
+    ctype: str | None = None,
+    name: str | None = None,
+    check_button_toggle: bool = True,
+) -> dict[str, Any]:
     rect = ctrl.BoundingRectangle
     left, top, right, bottom = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
     w = max(0, right - left)
     h = max(0, bottom - top)
-    ctype = ctrl.ControlTypeName
+    resolved_ctype = ctype if ctype is not None else (ctrl.ControlTypeName or "")
+    resolved_name = name if name is not None else (ctrl.Name or "")
     node: dict[str, Any] = {
-        "control_type": ctype,
-        "name": ctrl.Name or "",
+        "control_type": resolved_ctype,
+        "name": resolved_name,
         "automation_id": ctrl.AutomationId or "",
         "class_name": ctrl.ClassName or "",
         "is_enabled": bool(ctrl.IsEnabled),
@@ -358,7 +365,7 @@ def _serialize_control(ctrl: auto.Control) -> dict[str, Any]:
     if w > 0 and h > 0:
         node["center"] = {"x": left + w // 2, "y": top + h // 2}
 
-    if ctype in VALUE_CONTROL_TYPES:
+    if resolved_ctype in VALUE_CONTROL_TYPES:
         try:
             val_pat = ctrl.GetValuePattern()
             if val_pat is not None:
@@ -368,7 +375,8 @@ def _serialize_control(ctrl: auto.Control) -> dict[str, Any]:
         except Exception:
             pass
 
-    if ctype in {"CheckBoxControl", "RadioButtonControl", "ButtonControl"}:
+    toggle_types = {"CheckBoxControl", "RadioButtonControl", "ButtonControl"} if check_button_toggle else {"CheckBoxControl", "RadioButtonControl"}
+    if resolved_ctype in toggle_types:
         try:
             tog = ctrl.GetTogglePattern()
             if tog is not None:
@@ -376,7 +384,7 @@ def _serialize_control(ctrl: auto.Control) -> dict[str, Any]:
         except Exception:
             pass
 
-    if ctype in {"ListItemControl", "TabItemControl", "RadioButtonControl", "TreeItemControl"}:
+    if resolved_ctype in {"ListItemControl", "TabItemControl", "RadioButtonControl", "TreeItemControl"}:
         try:
             sel = ctrl.GetSelectionItemPattern()
             if sel is not None:
@@ -403,29 +411,48 @@ def get_ui_tree(
     max_depth: int = 4,
     max_nodes: int = 180,
     interactive_only: bool = False,
+    time_budget_ms: int = 3500,
 ) -> dict[str, Any]:
     """Return a bounded UI Automation tree for a window (or current foreground window)."""
     ensure_dpi_aware()
     max_depth = max(1, min(max_depth, 10))
     max_nodes = max(10, min(max_nodes, 600))
+    deadline = time.perf_counter() + max(0.2, min(int(time_budget_ms), 15000) / 1000.0)
 
     with auto.UIAutomationInitializerInThread():
         auto.SetGlobalSearchTimeout(1.0)
         root = _get_root_control(hwnd)
         count = 0
+        visited = 0
         truncated = False
+        timed_out = False
 
         def _walk(ctrl: auto.Control, depth: int) -> dict[str, Any] | None:
-            nonlocal count, truncated
+            nonlocal count, visited, truncated, timed_out
             if count >= max_nodes:
                 truncated = True
                 return None
+            visited += 1
+            if visited % 20 == 0:
+                check_abort()
+                if time.perf_counter() >= deadline:
+                    truncated = True
+                    timed_out = True
+                    return None
 
-            is_interactive = ctrl.ControlTypeName in INTERACTIVE_CONTROL_TYPES
+            try:
+                ctype = ctrl.ControlTypeName or ""
+            except Exception:
+                return None
+            is_interactive = ctype in INTERACTIVE_CONTROL_TYPES
             children_nodes: list[dict[str, Any]] = []
             if depth < max_depth:
-                for child in ctrl.GetChildren():
-                    if count >= max_nodes:
+                try:
+                    children = ctrl.GetChildren()
+                except Exception:
+                    children = []
+                for child in children:
+                    if count >= max_nodes or timed_out:
                         truncated = True
                         break
                     serialized_child = _walk(child, depth + 1)
@@ -435,18 +462,24 @@ def get_ui_tree(
             if interactive_only and depth > 0 and not is_interactive and not children_nodes:
                 return None
 
+            try:
+                node = _serialize_control(ctrl, ctype=ctype, check_button_toggle=False)
+            except Exception:
+                return None
             count += 1
-            node = _serialize_control(ctrl)
             if children_nodes:
                 node["children"] = children_nodes
             return node
 
         tree = _walk(root, 0)
-        return {
+        out: dict[str, Any] = {
             "node_count": count,
             "truncated": truncated,
             "tree": tree,
         }
+        if timed_out:
+            out["truncated_by_timeout"] = True
+        return out
 
 
 def find_ui_elements(
@@ -456,11 +489,13 @@ def find_ui_elements(
     automation_id: str | None = None,
     max_depth: int = 6,
     max_results: int = 20,
+    time_budget_ms: int = 4000,
 ) -> list[dict[str, Any]]:
     """Breadth-first search for UI Automation elements matching any combination of filters."""
     ensure_dpi_aware()
     max_depth = max(1, min(max_depth, 12))
     max_results = max(1, min(max_results, 100))
+    deadline = time.perf_counter() + max(0.2, min(int(time_budget_ms), 15000) / 1000.0)
 
     name_l = name.lower() if name else None
     ct_l = control_type.lower() if control_type else None
@@ -477,23 +512,35 @@ def find_ui_elements(
         while queue and len(matches) < max_results and visited < max_visit:
             ctrl, depth = queue.popleft()
             visited += 1
+            if visited % 20 == 0:
+                check_abort()
+                if time.perf_counter() >= deadline:
+                    break
 
-            c_name = (ctrl.Name or "").lower()
-            c_type = (ctrl.ControlTypeName or "").lower()
-            c_aid = (ctrl.AutomationId or "").lower()
+            if depth > 0:
+                try:
+                    ok = True
+                    fetched_ctype: str | None = None
+                    fetched_name: str | None = None
+                    if ct_l is not None:
+                        fetched_ctype = ctrl.ControlTypeName or ""
+                        if ct_l not in fetched_ctype.lower():
+                            ok = False
+                    if ok and name_l is not None:
+                        fetched_name = ctrl.Name or ""
+                        if name_l not in fetched_name.lower():
+                            ok = False
+                    if ok and aid_l is not None:
+                        c_aid = (ctrl.AutomationId or "").lower()
+                        if aid_l != c_aid:
+                            ok = False
 
-            ok = True
-            if name_l is not None and name_l not in c_name:
-                ok = False
-            if ok and ct_l is not None and ct_l not in c_type:
-                ok = False
-            if ok and aid_l is not None and aid_l != c_aid:
-                ok = False
-
-            if ok and depth > 0:
-                entry = _serialize_control(ctrl)
-                entry["match_index"] = len(matches)
-                matches.append(entry)
+                    if ok:
+                        entry = _serialize_control(ctrl, ctype=fetched_ctype, name=fetched_name)
+                        entry["match_index"] = len(matches)
+                        matches.append(entry)
+                except Exception:
+                    continue
 
             if depth < max_depth:
                 try:
@@ -512,6 +559,7 @@ def _locate_control(
     automation_id: str | None,
     index: int,
     max_depth: int = 7,
+    time_budget_ms: int = 4000,
 ) -> auto.Control:
     if not any([name, control_type, automation_id]):
         raise ValueError("Provide at least one filter: name, control_type, or automation_id")
@@ -519,6 +567,7 @@ def _locate_control(
     name_l = name.lower() if name else None
     ct_l = control_type.lower() if control_type else None
     aid_l = automation_id.lower() if automation_id else None
+    deadline = time.perf_counter() + max(0.2, min(int(time_budget_ms), 15000) / 1000.0)
 
     root = _get_root_control(hwnd)
     queue: deque[tuple[auto.Control, int]] = deque([(root, 0)])
@@ -528,22 +577,27 @@ def _locate_control(
     while queue and visited < 1500:
         ctrl, depth = queue.popleft()
         visited += 1
-        c_name = (ctrl.Name or "").lower()
-        c_type = (ctrl.ControlTypeName or "").lower()
-        c_aid = (ctrl.AutomationId or "").lower()
+        if visited % 20 == 0:
+            check_abort()
+            if time.perf_counter() >= deadline:
+                break
 
-        ok = True
-        if name_l is not None and name_l not in c_name:
-            ok = False
-        if ok and ct_l is not None and ct_l not in c_type:
-            ok = False
-        if ok and aid_l is not None and aid_l != c_aid:
-            ok = False
+        if depth > 0:
+            try:
+                ok = True
+                if ct_l is not None and ct_l not in (ctrl.ControlTypeName or "").lower():
+                    ok = False
+                if ok and name_l is not None and name_l not in (ctrl.Name or "").lower():
+                    ok = False
+                if ok and aid_l is not None and aid_l != (ctrl.AutomationId or "").lower():
+                    ok = False
 
-        if ok and depth > 0:
-            if len(matches) == index:
-                return ctrl
-            matches.append(ctrl)
+                if ok:
+                    if len(matches) == index:
+                        return ctrl
+                    matches.append(ctrl)
+            except Exception:
+                continue
 
         if depth < max_depth:
             try:
@@ -658,16 +712,31 @@ def get_window_state(
             has_bounds = r > l and b > t
             queue: deque[tuple[auto.Control, int]] = deque([(root, 0)])
             visited = 0
+            tree_deadline = time.perf_counter() + 2.5
+            timed_out = False
 
             while queue and len(cached) < max_nodes and visited < 1200:
                 ctrl, depth = queue.popleft()
                 visited += 1
-                ctype = ctrl.ControlTypeName
-                is_inter = ctype in INTERACTIVE_CONTROL_TYPES
-                name = (ctrl.Name or "").strip()
+                if visited % 20 == 0:
+                    check_abort()
+                    if time.perf_counter() >= tree_deadline:
+                        timed_out = True
+                        break
+                try:
+                    ctype = ctrl.ControlTypeName or ""
+                    is_inter = ctype in INTERACTIVE_CONTROL_TYPES
+                    name = (ctrl.Name or "").strip()
+                except Exception:
+                    continue
 
                 if depth > 0 and (not interactive_only or is_inter or name):
-                    info = _serialize_control(ctrl)
+                    try:
+                        info = _serialize_control(
+                            ctrl, ctype=ctype, name=name, check_button_toggle=False
+                        )
+                    except Exception:
+                        info = {}
                     center = info.get("center")
                     if center and (is_inter or name or "value" in info):
                         cx, cy = int(center["x"]), int(center["y"])
@@ -695,6 +764,8 @@ def get_window_state(
             _ELEMENT_CACHE[target_hwnd] = cached
             state["element_count"] = len(cached)
             state["elements_compact"] = lines
+            if timed_out:
+                state["truncated_by_timeout"] = True
 
     if include_ocr and target_hwnd:
         from .ocr import ocr_screen
@@ -934,8 +1005,9 @@ def list_child_dialogs(
     pid: int | None = None,
     title_contains: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Find visible modal/owned dialogs belonging to a parent `hwnd` or `pid`."""
+    """Find visible modal/owned dialogs belonging to a parent `hwnd` or `pid` (or any visible #32770/owned dialog if both are omitted)."""
     target_pid = int(pid) if pid is not None else (get_window_pid(hwnd) if hwnd is not None else 0)
+    unscoped = hwnd is None and pid is None
     needle = title_contains.lower().strip() if title_contains else None
     dialogs: list[dict[str, Any]] = []
     for win in list_windows(only_visible=True, include_untitled=False):
@@ -943,14 +1015,21 @@ def list_child_dialogs(
         if hwnd is not None and w_hwnd == int(hwnd):
             continue
         owner = int(user32.GetWindow(wintypes.HWND(w_hwnd), GW_OWNER) or 0)
-        same_owner = hwnd is not None and owner == int(hwnd)
-        same_pid = target_pid > 0 and int(win["pid"]) == target_pid
-        is_dialog_cls = win.get("class_name") == "#32770" or same_owner
-        if not (same_owner or (same_pid and is_dialog_cls)):
-            continue
+        cls = win.get("class_name")
+        if unscoped:
+            if cls != "#32770" and owner == 0:
+                continue
+        else:
+            same_owner = hwnd is not None and owner == int(hwnd)
+            same_pid = target_pid > 0 and int(win["pid"]) == target_pid
+            is_dialog_cls = cls == "#32770" or same_owner
+            if not (same_owner or (same_pid and is_dialog_cls)):
+                continue
         if needle and needle not in win["title"].lower():
             continue
         dialogs.append({**win, "owner_hwnd": owner})
+    # Prioritize standard #32770 file/modal dialogs over generic owned windows
+    dialogs.sort(key=lambda d: (0 if d.get("class_name") == "#32770" else 1))
     return dialogs
 
 
@@ -996,9 +1075,10 @@ def handle_file_dialog(
     if hwnd is not None and get_window_class(hwnd) == "#32770":
         dlg_hwnd = int(hwnd)
     else:
-        dlg_res = wait_dialog(hwnd=hwnd, timeout_ms=timeout_ms, poll_ms=80)
+        dlg_res = wait_dialog(hwnd=hwnd, timeout_ms=timeout_ms, poll_ms=60)
         if dlg_res["found"]:
-            dlg_hwnd = int(dlg_res["dialogs"][0]["hwnd"])
+            file_dlg = next((d for d in dlg_res["dialogs"] if d.get("class_name") == "#32770"), None)
+            dlg_hwnd = int((file_dlg or dlg_res["dialogs"][0])["hwnd"])
         else:
             for win in list_windows(only_visible=True):
                 if win.get("class_name") == "#32770":

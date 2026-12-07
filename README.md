@@ -2,14 +2,15 @@
 
 Локальный MCP-сервер для Windows (`stdio`), позволяющий ИИ-агенту считывать экран и управлять компьютером.
 
-## Возможности (46 инструментов)
+## Возможности (47 инструментов)
 
 - **Пакетное выполнение, запуск программ и быстрое чтение экрана**:
   - `desktop_ensure_window` — идемпотентно находит или запускает приложение/URL, ждёт окно, раскладывает рядом с чатом и сразу возвращает `hwnd` + `desktop_window_state` за **1 вызов**.
   - `desktop_list_apps` / `desktop_launch_app` — поиск и мгновенный запуск установленных/открытых приложений Windows (`App Paths` + Меню «Пуск») без `Win+R`.
-  - `desktop_window_state` — компактный снимок состояния окна за 1 вызов (`focused_element`, фильтрованное без дублей дерево UIA `[0] ... @ x,y` и опционально OCR).
-  - `desktop_batch` — выполняет до 50 шагов за **один вызов MCP** с замером `elapsed_ms`, переменными между шагами (`save_as`, `$last_hwnd`, `$last_dialog`, `$last_x + N`), смещениями `offset_x/y`, условиями (`if_text_exists`, `if_window_exists`), `optional: true`, `retries` и `capture_region` / `grid=true`.
+  - `desktop_window_state` — компактный снимок состояния окна за 1 вызов (`focused_element`, фильтрованное без дублей дерево UIA `[0] ... @ x,y` с тайм-бюджетом и защитой от `COMError`, опционально OCR).
+  - `desktop_batch` — выполняет до 50 шагов за **один вызов MCP** с замером `elapsed_ms`, переменными между шагами (`save_as`, `$last_hwnd`, `$last_dialog`, `$last_x + N`), смещениями `offset_x/y`, плоскими регионами `left/top/width/height`, алиасами параметров (`start_x/end_x`, `delta`/`amount`+`direction`), условиями (`if_text_exists`, `if_window_exists`), `optional: true`, `retries`, `capture_region` / `grid=true` и структурированным JSON при ошибке шага (`ok: false`, `failed_step`, `error`, частичные `results`).
   - `desktop_macro` — сохранение и запуск переиспользуемых параметризованных макросов (`${param}`) поверх `desktop_batch`.
+  - `desktop_get_logs` — чтение последних записей ротируемого лога сервера (`~/.desktop_mcp/server.log`) с фильтром по уровню (`INFO` / `ERROR`).
   - `desktop_ocr` / `desktop_ocr_near` — офлайн-OCR Windows (`Windows.Media.Ocr` с тёплым движком): компактный вывод `[idx] text @ x,y`, OCR вокруг якоря, `diff_from_previous=true` и захват перекрытых окон (`capture_occluded=true`).
   - `desktop_find_image`, `desktop_scroll_until` — поиск иконок по шаблону и авто-скролл до появления текста/картинки с опциональным кликом.
   - `desktop_get_pixel`, `desktop_wait_stable`, `wait_content_ready`, `desktop_wait_cursor_idle` — проверка цвета пикселя, стабилизации кадра, непустого рендера (графики/React) и занятости курсора.
@@ -39,6 +40,7 @@
 - `DESKTOP_MCP_DRY_RUN=1` — режим симуляции без реальных кликов и ввода текста.
 - `DESKTOP_MCP_OVERLAY=1` — автоматический показ экранного оверлея и прослушивание `ESC` при управлении ПК (`0` — выключить автопоказ).
 - `DESKTOP_MCP_MACROS_FILE=C:\path\to\macros.json` — путь к файлу сохранённых макросов `desktop_macro` (по умолчанию `~/.desktop_mcp/macros.json`).
+- `DESKTOP_MCP_LOG_FILE=C:\path\to\server.log` — переопределение пути лог-файла сервера (по умолчанию включён ротируемый `~/.desktop_mcp/server.log`, задайте `off` для отключения).
 - `DESKTOP_MCP_PROTECT_CHAT=1` — запрещать клики/перетаскивания по окну Antigravity.
 - `DESKTOP_MCP_PROTECTED_REGION=0,0,900,2000` — запретная область координат (можно несколько через `;`).
 - `DESKTOP_MCP_CONFIRM_DANGEROUS=1` — требовать `confirm_dangerous=true` для опасных хоткеев (`Alt+F4`, `Shift+Delete`, `Win+L`).

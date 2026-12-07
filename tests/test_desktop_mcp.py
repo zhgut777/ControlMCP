@@ -248,6 +248,7 @@ def test_stdio_end_to_end_handshake_and_tools() -> None:
                     "desktop_scroll_until",
                     "desktop_handle_file_dialog",
                     "desktop_macro",
+                    "desktop_get_logs",
                     "desktop_arrange_workspace",
                     "desktop_set_topmost",
                     "desktop_restore_layout",
@@ -1065,3 +1066,186 @@ def test_batch_vars_offsets_wait_content_scroll_dialog_and_macros(
     run_payload = json.loads(run_blocks[0].text)
     assert run_payload["results"][0]["result"]["waited_ms"] == 120
     assert server.desktop_macro(action="delete", name="open_doc")["deleted"] is True
+
+
+def test_log_audit_fixes_dialogs_batch_aliases_regions_errors_and_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+    from desktop_mcp import input_ctrl, ocr
+
+    # 1. Key normalization ('page_up', 'arrow_down', 'caps_lock') & clicks up to 50
+    assert input_ctrl.resolve_vk("page_up") == 0x21
+    assert input_ctrl.resolve_vk("page-down") == 0x22
+    assert input_ctrl.resolve_vk("arrow_up") == 0x26
+    assert input_ctrl.resolve_vk("caps_lock") == 0x14
+    sent: list[int] = []
+    monkeypatch.setattr(input_ctrl, "_send_inputs", lambda items: sent.append(len(items)))
+    monkeypatch.setattr(input_ctrl, "mouse_move", lambda x, y: (x, y))
+    monkeypatch.setattr(input_ctrl, "get_cursor_pos", lambda: (500, 500))
+    multi = input_ctrl.mouse_click(x=500, y=500, clicks=10, interval_ms=0)
+    assert multi["clicks"] == 10 and len(sent) == 10
+
+    # 2. Unscoped list_child_dialogs / wait_dialog finds #32770 immediately without 5s timeout
+    monkeypatch.setattr(
+        uia,
+        "list_windows",
+        lambda **_kw: [
+            {"hwnd": 100, "pid": 1, "title": "Main", "class_name": "MainCls"},
+            {"hwnd": 200, "pid": 2, "title": "Popup", "class_name": "OtherCls"},
+            {"hwnd": 300, "pid": 1, "title": "Open File", "class_name": "#32770"},
+        ],
+    )
+    monkeypatch.setattr(uia.user32, "GetWindow", lambda h, _c: 100 if getattr(h, "value", h) in (200, 300) else 0)
+    t0 = time.perf_counter()
+    dlg = uia.wait_dialog(hwnd=None, timeout_ms=5000, poll_ms=50)
+    assert (time.perf_counter() - t0) < 0.5
+    assert dlg["found"] is True
+    assert dlg["dialogs"][0]["hwnd"] == 300  # #32770 prioritized first
+
+    # 3. desktop_batch flat region for OCR, drag/scroll aliases, 30s wait, and structured error JSON
+    monkeypatch.setenv("DESKTOP_MCP_DRY_RUN", "0")
+    monkeypatch.setattr(server, "_check_hwnd_process", lambda _h: None)
+    captured_ocr_regions: list[dict[str, int] | None] = []
+    monkeypatch.setattr(
+        ocr,
+        "ocr_screen",
+        lambda **kw: captured_ocr_regions.append(kw.get("region"))
+        or {"cache_key": 0, "line_count": 1, "lines_compact": ["[0] OK @ 2150,1150"], "elapsed_ms": 5.0},
+    )
+    drag_calls: list[tuple[int, int, int, int]] = []
+    monkeypatch.setattr(
+        input_ctrl,
+        "mouse_drag",
+        lambda x1, y1, x2, y2, **_kw: drag_calls.append((x1, y1, x2, y2)) or {"from": [x1, y1], "to": [x2, y2]},
+    )
+    scroll_calls: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        input_ctrl,
+        "mouse_scroll",
+        lambda clicks, x=None, y=None, horizontal=False: scroll_calls.append((clicks, horizontal))
+        or {"clicks": clicks, "horizontal": horizontal},
+    )
+
+    async def _run_batch_fixes() -> None:
+        res = await server.mcp.call_tool(
+            "desktop_batch",
+            {
+                "actions": [
+                    {"action": "drag", "start_x": 100, "start_y": 200, "end_x": 300, "end_y": 400},
+                    {"action": "scroll", "amount": 5, "direction": "down", "x": 500, "y": 500},
+                    {"action": "scroll", "delta": 3, "direction": "left"},
+                    {"action": "ocr", "left": 2100, "top": 1100, "width": 500, "height": 400, "compact": True},
+                    {"action": "window_state", "hwnd": "$last_dialog"},  # Missing var -> structured error
+                ]
+            },
+        )
+        blocks = getattr(res, "content", res)
+        if isinstance(blocks, tuple):
+            blocks = blocks[0]
+        payload = json.loads(blocks[0].text)
+        assert payload["ok"] is False
+        assert payload["aborted"] is False
+        assert payload["failed_step"] == 4
+        assert payload["failed_action"] == "window_state"
+        assert payload["error_type"] == "KeyError"
+        assert "$last_dialog" in payload["error"]
+        assert payload["steps_executed"] == 4
+        assert drag_calls == [(100, 200, 300, 400)]
+        assert scroll_calls == [(-5, False), (-3, True)]
+        assert captured_ocr_regions == [{"left": 2100, "top": 1100, "width": 500, "height": 400}]
+
+    asyncio.run(_run_batch_fixes())
+
+    # 4. protect_chat TTL cache avoids repeated EnumWindows calls per click
+    find_calls = {"n": 0}
+
+    def _fake_find_chat() -> dict[str, Any]:
+        find_calls["n"] += 1
+        return {"hwnd": 9999}
+
+    monkeypatch.setattr(uia, "find_antigravity_window", _fake_find_chat)
+    monkeypatch.setattr(winapi.user32, "IsWindow", lambda _h: 1)
+    monkeypatch.setattr(winapi.user32, "IsWindowVisible", lambda _h: 1)
+    monkeypatch.setattr(winapi.user32, "WindowFromPoint", lambda _pt: 1234)
+    monkeypatch.setattr(winapi.user32, "GetAncestor", lambda _h, _f: 1234)
+    monkeypatch.setattr(winapi, "get_window_rect", lambda _h: (0, 0, 400, 400))
+    safety.clear_chat_hwnd_cache()
+    try:
+        safety.configure_safety_policy(protect_chat=True)
+        for _ in range(5):
+            safety.check_point_allowed(1000, 1000)
+        assert find_calls["n"] == 1
+    finally:
+        safety.configure_safety_policy(clear=True)
+        safety.clear_chat_hwnd_cache()
+
+    # 5. capture_occluded=True + region crops occluded capture
+    full_img = PILImage.new("RGB", (400, 300), (10, 20, 30))
+    monkeypatch.setattr(screen, "_grab_window_wgc", lambda _h: (full_img, 100, 50))
+    cropped_img, ox, oy, method = screen.grab_window_or_screen(
+        hwnd=555,
+        capture_occluded=True,
+        region={"left": 150, "top": 80, "width": 100, "height": 60},
+    )
+    assert method == "wgc"
+    assert (ox, oy) == (150, 80)
+    assert cropped_img.size == (100, 60)
+
+    # 6. desktop_get_logs reads filtered tail of log file
+    log_path = tmp_path / "server.log"
+    log_path.write_text(
+        "2026-12-07 10:00:00 [INFO] ACTION ok\n"
+        "2026-12-07 10:00:01 [ERROR] ERROR boom\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DESKTOP_MCP_LOG_FILE", str(log_path))
+    monkeypatch.setattr(safety, "_ACTIVE_LOG_PATH", log_path)
+    errs_only = server.desktop_get_logs(lines=10, level="ERROR")
+    assert errs_only["exists"] is True
+    assert errs_only["line_count"] == 1
+    assert "boom" in errs_only["lines"][0]
+
+    # 7. UIA BFS skips transient failing child nodes without crashing find_ui_elements
+    class _BrokenChild:
+        @property
+        def ControlTypeName(self):
+            raise OSError("COMError transient control gone")
+
+    class _GoodChild:
+        ControlTypeName = "ButtonControl"
+        Name = "Save"
+        AutomationId = "btnSave"
+        ClassName = "Button"
+        IsEnabled = True
+        BoundingRectangle = SimpleNamespace(left=10, top=10, right=80, bottom=40)
+
+        def GetChildren(self):
+            return []
+
+        def GetTogglePattern(self):
+            return None
+
+    class _Root:
+        ControlTypeName = "WindowControl"
+        Name = "Win"
+        AutomationId = ""
+        ClassName = "WinCls"
+        IsEnabled = True
+        BoundingRectangle = SimpleNamespace(left=0, top=0, right=500, bottom=500)
+
+        def GetChildren(self):
+            return [_BrokenChild(), _GoodChild()]
+
+    class _FakeInit:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(uia.auto, "UIAutomationInitializerInThread", _FakeInit)
+    monkeypatch.setattr(uia.auto, "SetGlobalSearchTimeout", lambda _t: None)
+    monkeypatch.setattr(uia, "_get_root_control", lambda _h: _Root())
+    found_elems = uia.find_ui_elements(hwnd=1, control_type="Button", name="Save")
+    assert len(found_elems) == 1 and found_elems[0]["name"] == "Save"

@@ -411,13 +411,37 @@ def _crop_dwm_frame(img: Image.Image, win_left: int, win_top: int, hwnd: int) ->
     return img, win_left, win_top
 
 
+_wgc_loop_lock = threading.Lock()
+_wgc_loop: asyncio.AbstractEventLoop | None = None
+_wgc_thread: threading.Thread | None = None
+
+
+def _get_wgc_loop() -> asyncio.AbstractEventLoop:
+    """Keep a single warm background asyncio loop for WGC surface copies."""
+    global _wgc_loop, _wgc_thread
+    if _wgc_loop is not None and _wgc_thread is not None and _wgc_thread.is_alive():
+        return _wgc_loop
+    with _wgc_loop_lock:
+        if _wgc_loop is not None and _wgc_thread is not None and _wgc_thread.is_alive():
+            return _wgc_loop
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        t = threading.Thread(target=_runner, name="ControlMCPWGC", daemon=True)
+        t.start()
+        ready.wait(timeout=1.0)
+        _wgc_loop = loop
+        _wgc_thread = t
+        return loop
+
+
 def _run_async_coro(coro: Any) -> Any:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    return asyncio.run_coroutine_threadsafe(coro, _get_wgc_loop()).result()
 
 
 _wgc_lock = threading.Lock()
@@ -581,6 +605,26 @@ def _grab_window_printwindow(hwnd: int) -> tuple[Image.Image, int, int] | None:
         user32.ReleaseDC(h, hwnd_dc)
 
 
+def _crop_image_to_region(
+    img: Image.Image,
+    origin_x: int,
+    origin_y: int,
+    region: dict[str, int],
+) -> tuple[Image.Image, int, int] | None:
+    """Crop an occluded window capture to a screen-coordinate region if it overlaps."""
+    rl = int(region["left"])
+    rt = int(region["top"])
+    rr = rl + int(region["width"])
+    rb = rt + int(region["height"])
+    cl = max(0, rl - origin_x)
+    ct = max(0, rt - origin_y)
+    cr = min(img.width, rr - origin_x)
+    cb = min(img.height, rb - origin_y)
+    if cr <= cl or cb <= ct:
+        return None
+    return img.crop((cl, ct, cr, cb)), origin_x + cl, origin_y + ct
+
+
 def grab_window_or_screen(
     monitor_id: int = 1,
     region: dict[str, int] | None = None,
@@ -589,13 +633,17 @@ def grab_window_or_screen(
 ) -> tuple[Image.Image, int, int, str]:
     """Grab an image of a window, region, or monitor, returning (img, origin_x, origin_y, method)."""
     ensure_dpi_aware()
-    if hwnd is not None and capture_occluded and region is None:
-        wgc_res = _grab_window_wgc(hwnd)
-        if wgc_res is not None:
-            return wgc_res[0], wgc_res[1], wgc_res[2], "wgc"
-        pw_res = _grab_window_printwindow(hwnd)
-        if pw_res is not None:
-            return pw_res[0], pw_res[1], pw_res[2], "printwindow"
+    if hwnd is not None and capture_occluded:
+        for method_name, grabber in (("wgc", _grab_window_wgc), ("printwindow", _grab_window_printwindow)):
+            cap_res = grabber(hwnd)
+            if cap_res is None:
+                continue
+            cap_img, cap_ox, cap_oy = cap_res
+            if region is None:
+                return cap_img, cap_ox, cap_oy, method_name
+            cropped = _crop_image_to_region(cap_img, cap_ox, cap_oy, region)
+            if cropped is not None:
+                return cropped[0], cropped[1], cropped[2], method_name
 
     if hwnd is not None and region is None:
         region = get_window_capture_region(hwnd)

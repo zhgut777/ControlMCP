@@ -247,6 +247,12 @@ class OverlayController:
         self._wnd_proc_ref: Any = None
         self._hook_proc_ref: Any = None
         self._class_registered = False
+        self._dib_dc: Any = None
+        self._dib_hbmp: Any = None
+        self._dib_old_bmp: Any = None
+        self._dib_bits: int = 0
+        self._dib_size: tuple[int, int] = (0, 0)
+        self._last_update_post: float = 0.0
 
     def is_auto_show_enabled(self) -> bool:
         if self._auto_show_override is not None:
@@ -345,6 +351,47 @@ class OverlayController:
             # Exclude overlay from MSS / WGC / PrintWindow captures so OCR and vision never see it
             user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE)
 
+    def _release_dib(self) -> None:
+        if self._dib_old_bmp and self._dib_dc:
+            gdi32.SelectObject(self._dib_dc, self._dib_old_bmp)
+        if self._dib_hbmp:
+            gdi32.DeleteObject(self._dib_hbmp)
+        if self._dib_dc:
+            gdi32.DeleteDC(self._dib_dc)
+        self._dib_dc = None
+        self._dib_hbmp = None
+        self._dib_old_bmp = None
+        self._dib_bits = 0
+        self._dib_size = (0, 0)
+
+    def _ensure_dib(self, screen_dc: Any, w: int, h: int) -> bool:
+        if self._dib_dc and self._dib_hbmp and self._dib_bits and self._dib_size == (w, h):
+            return True
+        self._release_dib()
+        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+        if not mem_dc:
+            return False
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = -h
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bits = ctypes.c_void_p()
+        hbmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        if not hbmp or not bits.value:
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            gdi32.DeleteDC(mem_dc)
+            return False
+        old_bmp = gdi32.SelectObject(mem_dc, hbmp)
+        self._dib_dc = mem_dc
+        self._dib_hbmp = hbmp
+        self._dib_old_bmp = old_bmp
+        self._dib_bits = int(bits.value)
+        self._dib_size = (w, h)
+        return True
+
     def _paint_and_show(self) -> None:
         if not self._overlay_hwnd:
             self._create_overlay_window()
@@ -359,21 +406,10 @@ class OverlayController:
 
         hwnd = wintypes.HWND(self._overlay_hwnd)
         screen_dc = user32.GetWindowDC(None)
-        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-        bmi = BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth = w
-        bmi.biHeight = -h
-        bmi.biPlanes = 1
-        bmi.biBitCount = 32
-        bits = ctypes.c_void_p()
-        hbmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-        old_bmp = None
         try:
-            if not mem_dc or not hbmp or not bits.value:
+            if not screen_dc or not self._ensure_dib(screen_dc, w, h):
                 return
-            ctypes.memmove(bits.value, bgra, len(bgra))
-            old_bmp = gdi32.SelectObject(mem_dc, hbmp)
+            ctypes.memmove(self._dib_bits, bgra, len(bgra))
 
             pt_dst = POINT(l, t)
             pt_src = POINT(0, 0)
@@ -385,7 +421,7 @@ class OverlayController:
                 screen_dc,
                 ctypes.byref(pt_dst),
                 ctypes.byref(sz),
-                mem_dc,
+                self._dib_dc,
                 ctypes.byref(pt_src),
                 0,
                 ctypes.byref(blend),
@@ -394,12 +430,6 @@ class OverlayController:
             user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
             self._visible = True
         finally:
-            if old_bmp and mem_dc:
-                gdi32.SelectObject(mem_dc, old_bmp)
-            if hbmp:
-                gdi32.DeleteObject(hbmp)
-            if mem_dc:
-                gdi32.DeleteDC(mem_dc)
             if screen_dc:
                 user32.ReleaseDC(None, screen_dc)
 
@@ -436,6 +466,7 @@ class OverlayController:
                 user32.DispatchMessageW(ctypes.byref(msg))
 
         self._uninstall_hook()
+        self._release_dib()
         if self._overlay_hwnd:
             user32.DestroyWindow(wintypes.HWND(self._overlay_hwnd))
             self._overlay_hwnd = 0
@@ -493,13 +524,24 @@ class OverlayController:
         return self.status()
 
     def update(self, message: str | None = None, hwnd: int | None = None) -> dict[str, Any]:
-        """Update displayed status message and/or target window bounds."""
+        """Update displayed status message and/or target window bounds (throttled for rapid steps)."""
+        hwnd_changed = False
         with self._lock:
             if message is not None:
                 self._message = str(message)
             if hwnd is not None:
-                self._hwnd_target = int(hwnd)
-        if not is_dry_run() and (self._session_active or (self._active_ops > 0 and self.is_auto_show_enabled())):
+                new_hwnd = int(hwnd)
+                hwnd_changed = new_hwnd != self._hwnd_target
+                self._hwnd_target = new_hwnd
+            now = time.monotonic()
+            should_sync = (
+                not is_dry_run()
+                and (self._session_active or (self._active_ops > 0 and self.is_auto_show_enabled()))
+                and (hwnd_changed or self._aborted or (now - self._last_update_post) >= 0.065)
+            )
+            if should_sync:
+                self._last_update_post = now
+        if should_sync:
             self._ensure_ui_thread()
             self._post_ui(WM_APP_SYNC)
         return self.status()

@@ -6,12 +6,19 @@ import ctypes
 from datetime import datetime, timezone
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 logger = logging.getLogger("desktop_mcp")
+
+_DEFAULT_LOG_PATH = Path.home() / ".desktop_mcp" / "server.log"
+_ACTIVE_LOG_PATH: Path | None = None
+_CHAT_HWND_CACHE: tuple[Any, int | None, float] | None = None  # (finder_fn, hwnd, cached_at)
+_CHAT_CACHE_TTL_S = 4.0
 
 _SAFETY_STATE: dict[str, Any] = {
     "protect_chat": None,  # None => read DESKTOP_MCP_PROTECT_CHAT env
@@ -31,8 +38,20 @@ DANGEROUS_HOTKEYS: set[frozenset[str]] = {
 }
 
 
+def get_log_file_path() -> Path | None:
+    """Resolve the active server log path (defaults to ~/.desktop_mcp/server.log unless disabled)."""
+    env_val = os.environ.get("DESKTOP_MCP_LOG_FILE")
+    if env_val is not None:
+        cleaned = env_val.strip()
+        if cleaned.lower() in {"", "0", "none", "off", "false"}:
+            return None
+        return Path(cleaned).expanduser()
+    return _DEFAULT_LOG_PATH
+
+
 def configure_logging() -> None:
-    """Route all server logs strictly to stderr (and optional log file) to protect stdio JSON-RPC."""
+    """Route all server logs strictly to stderr and a rotating file log to protect stdio JSON-RPC."""
+    global _ACTIVE_LOG_PATH
     if logger.handlers:
         return
     level_name = os.environ.get("DESKTOP_MCP_LOG_LEVEL", "INFO").upper()
@@ -44,15 +63,52 @@ def configure_logging() -> None:
     stderr_handler.setFormatter(fmt)
     logger.addHandler(stderr_handler)
 
-    log_file = os.environ.get("DESKTOP_MCP_LOG_FILE", "").strip()
-    if log_file:
-        path = Path(log_file).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(path, encoding="utf-8")
-        file_handler.setFormatter(fmt)
-        logger.addHandler(file_handler)
+    log_path = get_log_file_path()
+    if log_path is not None:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                log_path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+            )
+            file_handler.setFormatter(fmt)
+            logger.addHandler(file_handler)
+            _ACTIVE_LOG_PATH = log_path
+        except OSError:
+            _ACTIVE_LOG_PATH = None
 
     logger.propagate = False
+
+
+def read_recent_logs(lines: int = 80, level: str | None = None) -> dict[str, Any]:
+    """Read the last `lines` entries from the active ControlMCP server log file."""
+    path = _ACTIVE_LOG_PATH or get_log_file_path()
+    n = max(1, min(int(lines), 500))
+    if path is None or not path.exists():
+        return {"log_file": str(path) if path else None, "exists": False, "line_count": 0, "lines": []}
+    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if level:
+        needle = f"[{level.strip().upper()}]"
+        raw_lines = [ln for ln in raw_lines if needle in ln]
+    tail = raw_lines[-n:]
+    return {
+        "log_file": str(path),
+        "exists": True,
+        "total_lines": len(raw_lines),
+        "line_count": len(tail),
+        "lines": tail,
+    }
+
+
+def log_tool_error(tool_name: str, exc: BaseException, details: dict[str, Any] | None = None) -> None:
+    """Record structured tool failures to stderr and the rotating server log."""
+    payload = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "tool": tool_name,
+        "error_type": type(exc).__name__,
+        "error": str(exc),
+        **(details or {}),
+    }
+    logger.error("ERROR %s", json.dumps(payload, ensure_ascii=False))
 
 
 def is_dry_run() -> bool:
@@ -153,6 +209,34 @@ def get_safety_policy() -> dict[str, Any]:
     }
 
 
+def clear_chat_hwnd_cache() -> None:
+    """Invalidate the cached Antigravity window handle used by protect_chat."""
+    global _CHAT_HWND_CACHE
+    _CHAT_HWND_CACHE = None
+
+
+def _get_cached_chat_hwnd() -> int | None:
+    """Return Antigravity window HWND using a short TTL cache to avoid EnumWindows on every click."""
+    global _CHAT_HWND_CACHE
+    from .uia import find_antigravity_window
+    from .winapi import user32
+    from ctypes import wintypes
+
+    now = time.monotonic()
+    if _CHAT_HWND_CACHE is not None:
+        cached_fn, cached_hwnd, cached_at = _CHAT_HWND_CACHE
+        if cached_fn is find_antigravity_window and (now - cached_at) < _CHAT_CACHE_TTL_S:
+            if cached_hwnd is None:
+                return None
+            if user32.IsWindow(wintypes.HWND(cached_hwnd)) and user32.IsWindowVisible(wintypes.HWND(cached_hwnd)):
+                return cached_hwnd
+
+    chat = find_antigravity_window()
+    hwnd = int(chat["hwnd"]) if chat else None
+    _CHAT_HWND_CACHE = (find_antigravity_window, hwnd, now)
+    return hwnd
+
+
 def check_point_allowed(x: int | None, y: int | None) -> None:
     """Reject mouse clicks/drags targeting protected screen regions or protected chat windows."""
     if x is None or y is None:
@@ -166,11 +250,9 @@ def check_point_allowed(x: int | None, y: int | None) -> None:
 
     protected_hwnds = set(policy["protected_hwnds"])
     if policy["protect_chat"]:
-        from .uia import find_antigravity_window
-
-        chat = find_antigravity_window()
-        if chat:
-            protected_hwnds.add(int(chat["hwnd"]))
+        chat_hwnd = _get_cached_chat_hwnd()
+        if chat_hwnd is not None:
+            protected_hwnds.add(chat_hwnd)
 
     if protected_hwnds:
         from .winapi import GA_ROOT, POINT, get_window_rect, user32
