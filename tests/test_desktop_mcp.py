@@ -1289,3 +1289,26 @@ def test_log_audit_fixes_dialogs_batch_aliases_regions_errors_and_cache(
         assert captured_ocr_regions == [app_body, custom_trim]
 
     asyncio.run(_run_content_only())
+
+    # 9. OCR contrast/upscale fallback recovers faint text on colored highlight while preserving screen coords
+    from PIL import ImageDraw, ImageFont
+
+    # Blank uniform image must NOT trigger enhanced fallback
+    blank = PILImage.new("RGB", (300, 80), (240, 240, 240))
+    assert ocr._prepare_enhanced_ocr_image(blank) is None
+
+    # Low-contrast text on Google-Drive-style blue highlight row
+    faint = PILImage.new("RGB", (520, 70), (194, 231, 255))
+    fd = ImageDraw.Draw(faint)
+    try:
+        ffont = ImageFont.truetype("C:/Windows/Fonts/arial.ttf", 14)
+    except OSError:
+        ffont = ImageFont.load_default(size=14)
+    fd.text((40, 22), "GeodesicCalc 2026", fill=(135, 165, 185), font=ffont)
+
+    res_enh = ocr.ocr_image(faint, origin_x=1000, origin_y=580, compact=True, cache_key=990)
+    assert res_enh["line_count"] >= 1
+    assert any("Geodesic" in ln or "2026" in ln for ln in res_enh["lines_compact"])
+    # Verify mapped coordinates stay within original crop bounds (1000..1520, 580..650), not 2x shifted!
+    pt_x, pt_y = ocr.get_cached_ocr_point(990, 0)
+    assert 1000 <= pt_x <= 1520 and 580 <= pt_y <= 650

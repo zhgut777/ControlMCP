@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageOps, ImageStat
 from winrt.windows.globalization import Language
 from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
@@ -134,6 +134,21 @@ def _diff_compact_lines(prev_texts: list[str], curr_lines: list[dict[str, Any]])
     return {"added_lines": added, "removed_lines": removed, "changed": bool(added or removed)}
 
 
+def _prepare_enhanced_ocr_image(img: Image.Image) -> tuple[Image.Image, float, float] | None:
+    """Enhance low-contrast/colored-highlight crops via grayscale autocontrast + optional 2x upscale."""
+    gray = img.convert("L")
+    std_dev = float(ImageStat.Stat(gray).stddev[0])
+    if std_dev < 3.5:
+        return None
+    enhanced = ImageOps.autocontrast(gray, cutoff=1)
+    if max(img.width, img.height) <= 1800 and min(img.width, img.height) <= 450:
+        new_w = max(1, img.width * 2)
+        new_h = max(1, img.height * 2)
+        enhanced = enhanced.resize((new_w, new_h), Image.Resampling.BICUBIC)
+        return enhanced, img.width / new_w, img.height / new_h
+    return enhanced, 1.0, 1.0
+
+
 def ocr_image(
     img: Image.Image,
     origin_x: int = 0,
@@ -143,10 +158,43 @@ def ocr_image(
     compact: bool = False,
     cache_key: int = 0,
     diff_from_previous: bool = False,
+    enhance_fallback: bool = True,
+    force_enhance: bool = False,
 ) -> dict[str, Any]:
     """Run Windows OCR on a PIL image and map bounding boxes to virtual-screen coordinates."""
     t0 = time.perf_counter()
-    full_text, raw_lines, (sx, sy) = _run_coro(_recognize_pil(img, language))
+    used_enhanced = False
+    if force_enhance:
+        prep = _prepare_enhanced_ocr_image(img)
+        if prep is not None:
+            enh_img, esx, esy = prep
+            full_text, raw_lines, (sx, sy) = _run_coro(_recognize_pil(enh_img, language))
+            sx *= esx
+            sy *= esy
+            used_enhanced = True
+            if not raw_lines:
+                inv_text, inv_lines, (isx, isy) = _run_coro(_recognize_pil(ImageOps.invert(enh_img), language))
+                if inv_lines:
+                    full_text, raw_lines, sx, sy = inv_text, inv_lines, isx * esx, isy * esy
+        else:
+            full_text, raw_lines, (sx, sy) = _run_coro(_recognize_pil(img, language))
+    else:
+        full_text, raw_lines, (sx, sy) = _run_coro(_recognize_pil(img, language))
+        if not raw_lines and enhance_fallback:
+            prep = _prepare_enhanced_ocr_image(img)
+            if prep is not None:
+                enh_img, esx, esy = prep
+                enh_text, enh_lines, (nsx, nsy) = _run_coro(_recognize_pil(enh_img, language))
+                if enh_lines:
+                    full_text, raw_lines, sx, sy = enh_text, enh_lines, nsx * esx, nsy * esy
+                    used_enhanced = True
+                else:
+                    inv_text, inv_lines, (isx, isy) = _run_coro(
+                        _recognize_pil(ImageOps.invert(enh_img), language)
+                    )
+                    if inv_lines:
+                        full_text, raw_lines, sx, sy = inv_text, inv_lines, isx * esx, isy * esy
+                        used_enhanced = True
 
     lines_out: list[dict[str, Any]] = []
     compact_lines: list[str] = []
@@ -192,28 +240,37 @@ def ocr_image(
     elapsed = round((time.perf_counter() - t0) * 1000, 1)
 
     if diff_info is not None:
-        return {
+        out: dict[str, Any] = {
             "cache_key": cache_key,
             "line_count": len(lines_out),
             **diff_info,
             "elapsed_ms": elapsed,
         }
+        if used_enhanced:
+            out["enhanced"] = True
+        return out
 
     if compact and not include_words:
-        return {
+        out = {
             "cache_key": cache_key,
             "line_count": len(lines_out),
             "lines_compact": compact_lines,
             "elapsed_ms": elapsed,
         }
+        if used_enhanced:
+            out["enhanced"] = True
+        return out
 
-    return {
+    out = {
         "cache_key": cache_key,
         "text": full_text,
         "line_count": len(lines_out),
         "lines": lines_out,
         "elapsed_ms": elapsed,
     }
+    if used_enhanced:
+        out["enhanced"] = True
+    return out
 
 
 def ocr_screen(
@@ -337,35 +394,11 @@ def get_cached_ocr_point(cache_key: int, ocr_index: int) -> tuple[int, int]:
     return int(c["x"]), int(c["y"])
 
 
-def find_text_center(
-    text: str,
-    hwnd: int | None = None,
-    monitor_id: int = 1,
-    region: dict[str, int] | None = None,
-    language: str | None = None,
-    match_case: bool = False,
-    index: int = 0,
-    capture_occluded: bool = False,
-) -> dict[str, Any]:
-    """Find the screen center (x, y) of visible text using fast Windows OCR (checks word-level too)."""
-    needle = text if match_case else text.lower()
-    if not needle.strip():
-        raise ValueError("text must not be empty")
-
-    res = ocr_screen(
-        monitor_id=monitor_id,
-        region=region,
-        hwnd=hwnd,
-        language=language,
-        include_words=True,
-        compact=False,
-        capture_occluded=capture_occluded,
-    )
+def _extract_text_matches(res: dict[str, Any], needle: str, match_case: bool) -> list[dict[str, Any]]:
     matches: list[dict[str, Any]] = []
     for line in res["lines"]:
         line_txt = line["text"] if match_case else line["text"].lower()
         if needle in line_txt:
-            # Prefer tight word match if a single word matches the query
             word_match = None
             if " " not in needle.strip():
                 for w in line.get("words", []):
@@ -379,6 +412,56 @@ def find_text_center(
                 matches.append(
                     {"text": line["text"], "x": line["center"]["x"], "y": line["center"]["y"]}
                 )
+    return matches
+
+
+def find_text_center(
+    text: str,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    language: str | None = None,
+    match_case: bool = False,
+    index: int = 0,
+    capture_occluded: bool = False,
+) -> dict[str, Any]:
+    """Find the screen center (x, y) of visible text using fast Windows OCR (with contrast-enhanced retry)."""
+    needle = text if match_case else text.lower()
+    if not needle.strip():
+        raise ValueError("text must not be empty")
+
+    img, origin_x, origin_y, _ = grab_window_or_screen(
+        monitor_id=monitor_id,
+        region=region,
+        hwnd=hwnd,
+        capture_occluded=capture_occluded,
+    )
+    ckey = int(hwnd) if hwnd is not None else 0
+    res = ocr_image(
+        img=img,
+        origin_x=origin_x,
+        origin_y=origin_y,
+        language=language,
+        include_words=True,
+        compact=False,
+        cache_key=ckey,
+    )
+    matches = _extract_text_matches(res, needle, match_case)
+    if (index < 0 or index >= len(matches)) and not res.get("enhanced"):
+        enh_res = ocr_image(
+            img=img,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            language=language,
+            include_words=True,
+            compact=False,
+            cache_key=ckey,
+            force_enhance=True,
+        )
+        enh_matches = _extract_text_matches(enh_res, needle, match_case)
+        if len(enh_matches) > len(matches):
+            res = enh_res
+            matches = enh_matches
 
     if index < 0 or index >= len(matches):
         raise LookupError(f"Text {text!r} (index={index}) not found via OCR (matches={len(matches)})")
