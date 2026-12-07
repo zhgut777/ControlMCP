@@ -39,7 +39,6 @@ from .winapi import (
     WM_APP,
     WM_DESTROY,
     WM_KEYDOWN,
-    WM_QUIT,
     WM_SYSKEYDOWN,
     WNDCLASSEXW,
     WNDPROC,
@@ -156,7 +155,7 @@ def render_overlay_premultiplied_bgra(
     step_txt = (message or ("ПРЕРВАНО ПО ESC" if aborted else "Управление экраном")).strip()
     if len(step_txt) > 64:
         step_txt = step_txt[:61] + "..."
-    badge = "Заблокировано" if aborted else "ESC • Стоп"
+    badge = "Ctrl+Alt+R — продолжить" if aborted else "ESC • Стоп"
 
     pad_x = round(22 * scale)
     gap = round(16 * scale)
@@ -173,8 +172,6 @@ def render_overlay_premultiplied_bgra(
     if pw >= 200 and h >= ph + 20:
         x0 = (w - pw) // 2
         y0 = bw + round(10 * scale)
-        x1 = x0 + pw
-        y1 = y0 + ph
 
         pill_img = Image.new("RGBA", (pw + 2, ph + 2), (0, 0, 0, 0))
         d = ImageDraw.Draw(pill_img)
@@ -224,6 +221,29 @@ def render_overlay_premultiplied_bgra(
     return out.tobytes()
 
 
+VK_R = 0x52
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+
+
+def should_release_from_hook_event(
+    vk_code: int, flags: int, msg_type: int, ctrl_down: bool, alt_down: bool
+) -> bool:
+    """True only on a physical Ctrl+Alt+R, the user's way to lift the ESC latch."""
+    if msg_type not in (WM_KEYDOWN, WM_SYSKEYDOWN) or vk_code != VK_R:
+        return False
+    if flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED):
+        return False
+    return ctrl_down and alt_down
+
+
+def _esc_arm_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get("DESKTOP_MCP_ESC_ARM_SECONDS", "60")))
+    except ValueError:
+        return 60.0
+
+
 class OverlayController:
     """Thread-safe controller for the Windows overlay window and physical ESC abort hook."""
 
@@ -231,6 +251,8 @@ class OverlayController:
         self._lock = threading.RLock()
         self.abort_event = threading.Event()
         self._aborted = False
+        self._abort_by_user = False
+        self._armed_until = 0.0
         self._session_active = False
         self._auto_show_override: bool | None = None
         self._active_ops = 0
@@ -263,7 +285,7 @@ class OverlayController:
     def _should_display_ui(self) -> bool:
         if is_dry_run():
             return False
-        if self._aborted and (self._session_active or self._visible):
+        if self._aborted:
             return True
         return self._session_active or (self._active_ops > 0 and self.is_auto_show_enabled())
 
@@ -295,8 +317,16 @@ class OverlayController:
             if n_code >= 0 and l_param:
                 info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 if should_abort_from_hook_event(int(info.vkCode), int(info.flags), int(w_param)):
-                    if self._session_active or self._active_ops > 0:
+                    if self.is_esc_armed():
                         self.trigger_abort(reason="Нажата физическая клавиша ESC")
+                elif self._aborted and should_release_from_hook_event(
+                    int(info.vkCode),
+                    int(info.flags),
+                    int(w_param),
+                    user32.GetAsyncKeyState(VK_CONTROL) < 0,
+                    user32.GetAsyncKeyState(VK_MENU) < 0,
+                ):
+                    self.release_by_user()
             return int(user32.CallNextHookEx(self._hhook, n_code, w_param, l_param))
 
         self._hook_proc_ref = HOOKPROC(_hook_cb)
@@ -437,8 +467,6 @@ class OverlayController:
         if self._overlay_hwnd:
             user32.ShowWindow(wintypes.HWND(self._overlay_hwnd), SW_HIDE)
         self._visible = False
-        if not self._session_active and self._active_ops <= 0:
-            self._uninstall_hook()
 
     def _ui_loop(self) -> None:
         self._thread_id = int(kernel32.GetCurrentThreadId())
@@ -451,8 +479,8 @@ class OverlayController:
             if ret <= 0:
                 break
             if msg.message == WM_APP_SYNC:
+                self._install_hook()  # stays installed so ESC also works between tool calls
                 if self._should_display_ui():
-                    self._install_hook()
                     self._paint_and_show()
                 else:
                     self._hide_window()
@@ -481,7 +509,8 @@ class OverlayController:
         message: str | None = None,
         auto_show: bool | None = None,
     ) -> dict[str, Any]:
-        """Enable sticky overlay session + physical ESC listener and clear any latched abort."""
+        """Enable sticky overlay session + physical ESC listener."""
+        self._ensure_agent_may_release()
         with self._lock:
             self._aborted = False
             self.abort_event.clear()
@@ -501,18 +530,42 @@ class OverlayController:
         return self.status()
 
     def stop(self) -> dict[str, Any]:
-        """Disable overlay session, hide window, and detach the physical ESC hook."""
+        """Disable the sticky overlay session and hide the window."""
         with self._lock:
             self._session_active = False
             self._hwnd_target = None
             if self._active_ops <= 0:
                 self._visible = False
         if self._thread_id:
-            self._post_ui(WM_APP_HIDE)
+            self._post_ui(WM_APP_SYNC if self._aborted else WM_APP_HIDE)
         return self.status()
 
+    def is_esc_armed(self) -> bool:
+        """ESC aborts during an operation, a session, and for a while after the last action."""
+        return self._session_active or self._active_ops > 0 or time.monotonic() < self._armed_until
+
+    def _ensure_agent_may_release(self) -> None:
+        allow = os.environ.get("DESKTOP_MCP_ALLOW_AGENT_RESET", "").strip().lower() in {"1", "true", "yes"}
+        if self._aborted and self._abort_by_user and not allow:
+            raise PermissionError(
+                "The user stopped automation with ESC. Only the user can resume it "
+                "(physical Ctrl+Alt+R). Stop and tell the user."
+            )
+
+    def release_by_user(self) -> None:
+        """Lift the latch after a physical Ctrl+Alt+R."""
+        with self._lock:
+            self._aborted = False
+            self._abort_by_user = False
+            self._armed_until = time.monotonic() + _esc_arm_seconds()
+            self.abort_event.clear()
+            self._message = "Готов к работе"
+        if not is_dry_run() and self._thread_id:
+            self._post_ui(WM_APP_SYNC if self._session_active else WM_APP_HIDE)
+
     def reset(self, auto_show: bool | None = None) -> dict[str, Any]:
-        """Clear latched ESC abort state so subsequent automation calls are allowed again."""
+        """Clear an abort the agent set itself. An ESC pressed by the user stays latched."""
+        self._ensure_agent_may_release()
         with self._lock:
             self._aborted = False
             self.abort_event.clear()
@@ -546,11 +599,14 @@ class OverlayController:
             self._post_ui(WM_APP_SYNC)
         return self.status()
 
-    def trigger_abort(self, reason: str = "Прервано пользователем (ESC)") -> dict[str, Any]:
+    def trigger_abort(
+        self, reason: str = "Прервано пользователем (ESC)", by_user: bool = True
+    ) -> dict[str, Any]:
         """Latch abort state, wake all waiting threads immediately, and switch overlay to red."""
         with self._lock:
+            self._abort_by_user = by_user or (self._aborted and self._abort_by_user)
             self._aborted = True
-            self._message = f"ПРЕРВАНО ПО ESC • {reason}" if "ESC" not in reason else reason
+            self._message = f"ПРЕРВАНО • {reason}" if "ESC" not in reason else reason
             self.abort_event.set()
         if not is_dry_run() and self._thread_id:
             self._post_ui(WM_APP_SYNC)
@@ -560,8 +616,8 @@ class OverlayController:
         """Raise AutomationAbortedError immediately if ESC abort has been triggered."""
         if self._aborted or self.abort_event.is_set():
             raise AutomationAbortedError(
-                "ControlMCP automation interrupted by physical ESC key. "
-                "Call desktop_overlay(action='reset') or start a new session to resume."
+                "ControlMCP automation was stopped (ESC). Do not retry: tell the user. "
+                "Only the user can resume, with a physical Ctrl+Alt+R."
             )
 
     def interruptible_sleep(self, seconds: float) -> None:
@@ -579,6 +635,8 @@ class OverlayController:
                 "auto_show": self.is_auto_show_enabled(),
                 "visible": self._visible,
                 "aborted": self._aborted,
+                "aborted_by_user": self._aborted and self._abort_by_user,
+                "esc_armed": self.is_esc_armed(),
                 "active_ops": self._active_ops,
                 "target_hwnd": self._hwnd_target,
                 "message": self._message,
@@ -589,15 +647,13 @@ class OverlayController:
     def operation(self, message: str, hwnd: int | None = None) -> Iterator[None]:
         """Guard an automation tool call: check latched abort, show overlay & ESC hook, clean up after."""
         self.check_abort()
-        need_ui = False
         with self._lock:
             self._active_ops += 1
             self._message = message
             if hwnd is not None:
                 self._hwnd_target = int(hwnd)
-            need_ui = not is_dry_run() and (self._session_active or self.is_auto_show_enabled())
 
-        if need_ui:
+        if not is_dry_run():  # the ESC hook is needed even when the overlay is hidden
             self._ensure_ui_thread()
             self._post_ui(WM_APP_SYNC)
 
@@ -605,25 +661,16 @@ class OverlayController:
             yield
         finally:
             should_hide = False
-            aborted_flash = False
             with self._lock:
                 self._active_ops = max(0, self._active_ops - 1)
-                if self._active_ops == 0 and not self._session_active:
+                self._armed_until = time.monotonic() + _esc_arm_seconds()
+                if self._active_ops == 0 and not self._session_active and not self._aborted:
                     should_hide = True
-                    aborted_flash = self._aborted
-                    if not aborted_flash:
-                        self._hwnd_target = None
+                    self._hwnd_target = None
 
+            # A latched abort keeps the red notice on screen until the user releases it.
             if should_hide and self._thread_id:
-                if aborted_flash:
-                    # Keep red ESC notice briefly visible on non-blocking timer thread, then hide
-                    def _later() -> None:
-                        time.sleep(1.2)
-                        self._post_ui(WM_APP_HIDE)
-
-                    threading.Thread(target=_later, daemon=True).start()
-                else:
-                    self._post_ui(WM_APP_DELAYED_HIDE)
+                self._post_ui(WM_APP_DELAYED_HIDE)
 
 
 _MANAGER = OverlayController()

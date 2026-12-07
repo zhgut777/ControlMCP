@@ -1,8 +1,17 @@
-"""Fast in-process Windows Media OCR returning compact indexed or full screen-coordinate boxes."""
+"""Fast in-process Windows Media OCR returning compact indexed or full screen-coordinate boxes.
+
+By default two recognizers run side by side (the profile language and English/Russian),
+because the Russian engine alone misreads many English interface words and vice versa.
+"""
 
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from difflib import SequenceMatcher
+import hashlib
+import itertools
+import re
 import threading
 import time
 from typing import Any
@@ -13,16 +22,25 @@ from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
 from winrt.windows.storage.streams import DataWriter
 
-from .overlay import interruptible_sleep
-from .screen import get_window_capture_region, grab_window_or_screen
+from .overlay import check_abort, interruptible_sleep
+from .screen import grab_window_or_screen
 
-# Cache latest OCR line centers, engine instances, and persistent asyncio loop
-_OCR_CACHE: dict[int, list[dict[str, Any]]] = {}
-_PREV_COMPACT_TEXTS: dict[int, list[str]] = {}
+_SNAPSHOTS: OrderedDict[int, dict[str, Any]] = OrderedDict()  # id -> {"key", "lines"}
+_LATEST: dict[int, int] = {}  # cache_key (hwnd or 0) -> snapshot id
+_PREV_TEXTS: dict[tuple[Any, ...], list[str]] = {}
+_SNAPSHOT_IDS = itertools.count(1)
+_MAX_SNAPSHOTS = 32
+
 _ENGINE_CACHE: dict[str | None, OcrEngine] = {}
+_AUTO_TAGS: list[str] | None = None
 _LOOP_LOCK = threading.Lock()
 _OCR_LOOP: asyncio.AbstractEventLoop | None = None
 _OCR_THREAD: threading.Thread | None = None
+
+# Cyrillic letters that look like Latin ones, folded to Latin for matching only.
+_HOMOGLYPHS = str.maketrans("аеёкмнорстухвАВЕЁКМНОРСТУХ", "aeekmhopctyxbABEEKMHOPCTYX")
+# Letters the Russian engine never produces when it misreads Latin text.
+_CERTAINLY_CYRILLIC = set("бджзийлцчшщъыьэюя")
 
 
 def _get_ocr_loop() -> asyncio.AbstractEventLoop:
@@ -49,6 +67,10 @@ def _get_ocr_loop() -> asyncio.AbstractEventLoop:
         return loop
 
 
+def _available_tags() -> list[str]:
+    return [str(a.language_tag) for a in (getattr(OcrEngine, "available_recognizer_languages", []) or [])]
+
+
 def _create_ocr_engine(language: str | None) -> OcrEngine:
     key = language.strip() if language else None
     cached = _ENGINE_CACHE.get(key)
@@ -68,30 +90,42 @@ def _create_ocr_engine(language: str | None) -> OcrEngine:
                     matched_lang = avail
                     break
             if matched_lang is None:
-                avail_tags = [str(a.language_tag) for a in (getattr(OcrEngine, "available_recognizer_languages", []) or [])]
                 raise ValueError(
-                    f"OCR language '{key}' is not installed in Windows (available: {avail_tags})"
+                    f"OCR language '{key}' is not installed in Windows (available: {_available_tags()})"
                 )
             lang = matched_lang
         engine = OcrEngine.try_create_from_language(lang)
         if engine is None:
             raise RuntimeError(f"Failed to initialize Windows OCR for '{key}'")
-        _ENGINE_CACHE[key] = engine
-        return engine
-
-    engine = OcrEngine.try_create_from_user_profile_languages()
-    if engine is None:
-        raise RuntimeError("No Windows OCR language pack available for user profile")
-    _ENGINE_CACHE[None] = engine
+    else:
+        engine = OcrEngine.try_create_from_user_profile_languages()
+        if engine is None:
+            raise RuntimeError("No Windows OCR language pack available for user profile")
+    _ENGINE_CACHE[key] = engine
     return engine
 
 
-async def _recognize_pil(img: Image.Image, language: str | None) -> tuple[str, list[Any], tuple[float, float]]:
+def _languages_for(language: str | None) -> list[str | None]:
+    """`None`/'auto' → the profile recognizer plus an English or Russian companion."""
+    global _AUTO_TAGS
+    if language and language.strip().lower() != "auto":
+        return [language]
+    if _AUTO_TAGS is None:
+        primary = str(_create_ocr_engine(None).recognizer_language.language_tag)
+        companion_prefix = "ru" if primary.lower().startswith("en") else "en"
+        companion = next(
+            (t for t in _available_tags() if t.lower().split("-")[0] == companion_prefix), None
+        )
+        _AUTO_TAGS = [primary] + ([companion] if companion and companion != primary else [])
+    return list(_AUTO_TAGS)
+
+
+async def _recognize_pil(img: Image.Image, language: str | None) -> list[list[dict[str, Any]]]:
+    """Return lines of words with boxes in the pixel space of `img`."""
     engine = _create_ocr_engine(language)
     max_dim = int(getattr(OcrEngine, "max_image_dimension", 10000))
     orig_w, orig_h = img.size
-    scale_x = 1.0
-    scale_y = 1.0
+    sx = sy = 1.0
 
     work_img = img
     if max(orig_w, orig_h) > max_dim:
@@ -99,39 +133,118 @@ async def _recognize_pil(img: Image.Image, language: str | None) -> tuple[str, l
         new_w = max(1, round(orig_w * ratio))
         new_h = max(1, round(orig_h * ratio))
         work_img = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
-        scale_x = orig_w / new_w
-        scale_y = orig_h / new_h
+        sx = orig_w / new_w
+        sy = orig_h / new_h
 
     if work_img.mode != "RGBA":
         work_img = work_img.convert("RGBA")
 
-    raw = work_img.tobytes("raw", "BGRA")
     sb = SoftwareBitmap(BitmapPixelFormat.BGRA8, work_img.width, work_img.height)
     dw = DataWriter()
-    dw.write_bytes(raw)
+    dw.write_bytes(work_img.tobytes("raw", "BGRA"))
     sb.copy_from_buffer(dw.detach_buffer())
 
     res = await engine.recognize_async(sb)
-    return res.text, res.lines, (scale_x, scale_y)
+    lines: list[list[dict[str, Any]]] = []
+    for line in res.lines:
+        words = []
+        for word in line.words:
+            rect = word.bounding_rect
+            words.append(
+                {
+                    "text": word.text,
+                    "box": (
+                        rect.x * sx,
+                        rect.y * sy,
+                        (rect.x + rect.width) * sx,
+                        (rect.y + rect.height) * sy,
+                    ),
+                }
+            )
+        if words:
+            lines.append(words)
+    return lines
+
+
+async def _recognize_all(img: Image.Image, languages: list[str | None]) -> list[list[list[dict[str, Any]]]]:
+    return list(await asyncio.gather(*(_recognize_pil(img, tag) for tag in languages)))
 
 
 def _run_coro(coro: Any) -> Any:
-    fut = asyncio.run_coroutine_threadsafe(coro, _get_ocr_loop())
-    return fut.result()
+    return asyncio.run_coroutine_threadsafe(coro, _get_ocr_loop()).result()
 
 
-def _diff_compact_lines(prev_texts: list[str], curr_lines: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute added/removed OCR lines relative to previous snapshot for the same cache_key."""
-    prev_set = set(prev_texts)
-    curr_texts = [item["text"] for item in curr_lines]
-    curr_set = set(curr_texts)
-    added = [
-        f"[{item['index']}] {item['text']} @ {item['center']['x']},{item['center']['y']}"
-        for item in curr_lines
-        if item["text"] not in prev_set
-    ]
-    removed = [txt for txt in prev_texts if txt not in curr_set]
-    return {"added_lines": added, "removed_lines": removed, "changed": bool(added or removed)}
+# --- merging two recognizers -------------------------------------------------------------
+
+
+def _union(boxes: list[tuple[float, float, float, float]]) -> tuple[float, float, float, float]:
+    return (
+        min(b[0] for b in boxes),
+        min(b[1] for b in boxes),
+        max(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    )
+
+
+def _overlap(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    """Intersection area as a fraction of the smaller box."""
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return width * height / max(smaller, 1.0)
+
+
+def _looks_like_english(word: str) -> bool:
+    letters = word.strip(".,:;!?()[]\"'…&-—")
+    if not letters or not letters.isascii() or not letters.isalpha():
+        return False
+    return letters.islower() or letters.isupper() or letters.istitle()
+
+
+def _prefer_cyrillic(cyr: str, latin: str) -> bool:
+    letters = [c for c in cyr.lower() if c.isalpha()]
+    if not letters or any(c.isascii() for c in letters):
+        return False
+    if any(c in _CERTAINLY_CYRILLIC for c in letters):
+        return True
+    return not _looks_like_english(latin)
+
+
+def _merge_lines(
+    cyr_lines: list[list[dict[str, Any]]], latin_lines: list[list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Combine both readings. Each line keeps the rejected reading as `alt` for text search."""
+    merged: list[dict[str, Any]] = []
+    used: set[int] = set()
+    latin_boxes = [_union([w["box"] for w in line]) for line in latin_lines]
+    for cyr in cyr_lines:
+        box = _union([w["box"] for w in cyr])
+        partners = [i for i, other in enumerate(latin_boxes) if i not in used and _overlap(box, other) > 0.5]
+        used.update(partners)
+        latin_words = [w for i in partners for w in latin_lines[i]]
+        words: list[dict[str, Any]] = []
+        for word in cyr:
+            match = max(latin_words, key=lambda w: _overlap(w["box"], word["box"]), default=None)
+            if match is None or _overlap(match["box"], word["box"]) < 0.5:
+                words.append(word)
+            else:
+                words.append(word if _prefer_cyrillic(word["text"], match["text"]) else match)
+        deduped = [w for i, w in enumerate(words) if i == 0 or w is not words[i - 1]]
+        merged.append({"words": deduped, "alt": [v for v in (cyr, latin_words) if v]})
+    merged.extend({"words": line, "alt": []} for i, line in enumerate(latin_lines) if i not in used)
+    merged.sort(key=lambda ln: (round(_union([w["box"] for w in ln["words"]])[1] / 8), ln["words"][0]["box"][0]))
+    return merged
+
+
+def _recognize(img: Image.Image, languages: list[str | None]) -> list[dict[str, Any]]:
+    results = _run_coro(_recognize_all(img, languages))
+    if len(results) == 1:
+        return [{"words": line, "alt": []} for line in results[0]]
+    is_cyr = [str(tag or "").lower().startswith("ru") for tag in languages]
+    cyr_index = is_cyr.index(True) if any(is_cyr) else 0
+    return _merge_lines(results[cyr_index], results[1 - cyr_index])
 
 
 def _prepare_enhanced_ocr_image(img: Image.Image) -> tuple[Image.Image, float, float] | None:
@@ -149,6 +262,57 @@ def _prepare_enhanced_ocr_image(img: Image.Image) -> tuple[Image.Image, float, f
     return enhanced, 1.0, 1.0
 
 
+def _read_lines(
+    img: Image.Image, language: str | None, enhance_fallback: bool = True, force_enhance: bool = False
+) -> tuple[list[dict[str, Any]], bool]:
+    """OCR with the contrast-enhanced (and inverted) fallback. Boxes are in `img` pixels."""
+    languages = _languages_for(language)
+    if not force_enhance:
+        lines = _recognize(img, languages)
+        if lines or not enhance_fallback:
+            return lines, False
+    prep = _prepare_enhanced_ocr_image(img)
+    if prep is None:
+        return (_recognize(img, languages), False) if force_enhance else ([], False)
+    enhanced, sx, sy = prep
+    lines = _recognize(enhanced, languages) or _recognize(ImageOps.invert(enhanced), languages)
+    for line in lines:
+        seen: set[int] = set()
+        for words in (line["words"], *line["alt"]):
+            for word in words:
+                if id(word) not in seen:
+                    seen.add(id(word))
+                    x0, y0, x1, y1 = word["box"]
+                    word["box"] = (x0 * sx, y0 * sy, x1 * sx, y1 * sy)
+    return lines, True
+
+
+# --- public OCR --------------------------------------------------------------------------
+
+
+def _screen_rect(words: list[dict[str, Any]], origin_x: int, origin_y: int) -> dict[str, int]:
+    x0, y0, x1, y1 = _union([w["box"] for w in words])
+    return {
+        "left": origin_x + round(x0),
+        "top": origin_y + round(y0),
+        "right": origin_x + round(x1),
+        "bottom": origin_y + round(y1),
+    }
+
+
+def _center(rect: dict[str, int]) -> dict[str, int]:
+    return {"x": (rect["left"] + rect["right"]) // 2, "y": (rect["top"] + rect["bottom"]) // 2}
+
+
+def _store_snapshot(cache_key: int, lines: list[dict[str, Any]]) -> int:
+    snapshot_id = next(_SNAPSHOT_IDS)
+    _SNAPSHOTS[snapshot_id] = {"key": cache_key, "lines": lines}
+    _LATEST[cache_key] = snapshot_id
+    while len(_SNAPSHOTS) > _MAX_SNAPSHOTS:
+        _SNAPSHOTS.popitem(last=False)
+    return snapshot_id
+
+
 def ocr_image(
     img: Image.Image,
     origin_x: int = 0,
@@ -163,111 +327,45 @@ def ocr_image(
 ) -> dict[str, Any]:
     """Run Windows OCR on a PIL image and map bounding boxes to virtual-screen coordinates."""
     t0 = time.perf_counter()
-    used_enhanced = False
-    if force_enhance:
-        prep = _prepare_enhanced_ocr_image(img)
-        if prep is not None:
-            enh_img, esx, esy = prep
-            full_text, raw_lines, (sx, sy) = _run_coro(_recognize_pil(enh_img, language))
-            sx *= esx
-            sy *= esy
-            used_enhanced = True
-            if not raw_lines:
-                inv_text, inv_lines, (isx, isy) = _run_coro(_recognize_pil(ImageOps.invert(enh_img), language))
-                if inv_lines:
-                    full_text, raw_lines, sx, sy = inv_text, inv_lines, isx * esx, isy * esy
-        else:
-            full_text, raw_lines, (sx, sy) = _run_coro(_recognize_pil(img, language))
-    else:
-        full_text, raw_lines, (sx, sy) = _run_coro(_recognize_pil(img, language))
-        if not raw_lines and enhance_fallback:
-            prep = _prepare_enhanced_ocr_image(img)
-            if prep is not None:
-                enh_img, esx, esy = prep
-                enh_text, enh_lines, (nsx, nsy) = _run_coro(_recognize_pil(enh_img, language))
-                if enh_lines:
-                    full_text, raw_lines, sx, sy = enh_text, enh_lines, nsx * esx, nsy * esy
-                    used_enhanced = True
-                else:
-                    inv_text, inv_lines, (isx, isy) = _run_coro(
-                        _recognize_pil(ImageOps.invert(enh_img), language)
-                    )
-                    if inv_lines:
-                        full_text, raw_lines, sx, sy = inv_text, inv_lines, isx * esx, isy * esy
-                        used_enhanced = True
+    raw_lines, used_enhanced = _read_lines(img, language, enhance_fallback, force_enhance)
 
     lines_out: list[dict[str, Any]] = []
     compact_lines: list[str] = []
-
-    for line in raw_lines:
-        words_raw = list(line.words)
-        if not words_raw:
-            continue
-        min_x = min(w.bounding_rect.x for w in words_raw) * sx
-        min_y = min(w.bounding_rect.y for w in words_raw) * sy
-        max_x = max(w.bounding_rect.x + w.bounding_rect.width for w in words_raw) * sx
-        max_y = max(w.bounding_rect.y + w.bounding_rect.height for w in words_raw) * sy
-
-        left = origin_x + round(min_x)
-        top = origin_y + round(min_y)
-        right = origin_x + round(max_x)
-        bottom = origin_y + round(max_y)
-        cx, cy = (left + right) // 2, (top + bottom) // 2
-        idx = len(lines_out)
-
+    for idx, line in enumerate(raw_lines):
+        words = line["words"]
+        rect = _screen_rect(words, origin_x, origin_y)
+        center = _center(rect)
         entry: dict[str, Any] = {
             "index": idx,
-            "text": line.text,
-            "center": {"x": cx, "y": cy},
-            "rect": {"left": left, "top": top, "right": right, "bottom": bottom},
+            "text": " ".join(w["text"] for w in words),
+            "center": center,
+            "rect": rect,
         }
         if include_words:
             entry["words"] = [
-                {
-                    "text": w.text,
-                    "x": origin_x + round((w.bounding_rect.x + w.bounding_rect.width / 2.0) * sx),
-                    "y": origin_y + round((w.bounding_rect.y + w.bounding_rect.height / 2.0) * sy),
-                }
-                for w in words_raw
+                {"text": w["text"], **_center(_screen_rect([w], origin_x, origin_y))} for w in words
             ]
         lines_out.append(entry)
-        compact_lines.append(f"[{idx}] {line.text} @ {cx},{cy}")
+        compact_lines.append(f"[{idx}] {entry['text']} @ {center['x']},{center['y']}")
 
-    prev_texts = _PREV_COMPACT_TEXTS.get(cache_key, [])
-    diff_info = _diff_compact_lines(prev_texts, lines_out) if diff_from_previous else None
-    _PREV_COMPACT_TEXTS[cache_key] = [item["text"] for item in lines_out]
-    _OCR_CACHE[cache_key] = lines_out
-    elapsed = round((time.perf_counter() - t0) * 1000, 1)
-
-    if diff_info is not None:
-        out: dict[str, Any] = {
-            "cache_key": cache_key,
-            "line_count": len(lines_out),
-            **diff_info,
-            "elapsed_ms": elapsed,
-        }
-        if used_enhanced:
-            out["enhanced"] = True
-        return out
-
-    if compact and not include_words:
-        out = {
-            "cache_key": cache_key,
-            "line_count": len(lines_out),
-            "lines_compact": compact_lines,
-            "elapsed_ms": elapsed,
-        }
-        if used_enhanced:
-            out["enhanced"] = True
-        return out
-
-    out = {
-        "cache_key": cache_key,
-        "text": full_text,
-        "line_count": len(lines_out),
-        "lines": lines_out,
-        "elapsed_ms": elapsed,
-    }
+    snapshot_id = _store_snapshot(cache_key, lines_out)
+    diff_key = (cache_key, origin_x, origin_y, img.size)
+    out: dict[str, Any] = {"cache_key": cache_key, "snapshot_id": snapshot_id, "line_count": len(lines_out)}
+    if diff_from_previous:
+        previous = _PREV_TEXTS.get(diff_key, [])
+        current = {item["text"] for item in lines_out}
+        out["added_lines"] = [
+            compact_lines[i] for i, item in enumerate(lines_out) if item["text"] not in set(previous)
+        ]
+        out["removed_lines"] = [text for text in previous if text not in current]
+        out["changed"] = bool(out["added_lines"] or out["removed_lines"])
+    elif compact and not include_words:
+        out["lines_compact"] = compact_lines
+    else:
+        out["text"] = "\n".join(item["text"] for item in lines_out)
+        out["lines"] = lines_out
+    _PREV_TEXTS[diff_key] = [item["text"] for item in lines_out]
+    out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     if used_enhanced:
         out["enhanced"] = True
     return out
@@ -335,84 +433,106 @@ def ocr_near(
         # Grab only the tight region around (cx, cy) instead of capturing & cropping full screen
         direct_reg = {"left": cx - rx, "top": cy - ry, "width": rx * 2, "height": ry * 2}
         cropped, reg_ox, reg_oy, _ = grab_window_or_screen(
-            monitor_id=monitor_id,
-            region=direct_reg,
-            hwnd=hwnd,
-            capture_occluded=False,
+            monitor_id=monitor_id, region=direct_reg, hwnd=hwnd, capture_occluded=False
         )
-        res = ocr_image(
-            img=cropped,
-            origin_x=reg_ox,
-            origin_y=reg_oy,
-            language=language,
-            compact=compact,
-            cache_key=int(hwnd) if hwnd is not None else 0,
+        region_out = {**direct_reg, "left": reg_ox, "top": reg_oy}
+    else:
+        img, origin_x, origin_y, _ = grab_window_or_screen(
+            monitor_id=monitor_id, hwnd=hwnd, capture_occluded=capture_occluded
         )
-        res["anchor"] = {"x": cx, "y": cy}
-        res["region"] = {**direct_reg, "left": reg_ox, "top": reg_oy}
-        return res
+        crop_l = max(0, cx - rx - origin_x)
+        crop_t = max(0, cy - ry - origin_y)
+        crop_r = min(img.width, cx + rx - origin_x)
+        crop_b = min(img.height, cy + ry - origin_y)
+        if crop_r <= crop_l or crop_b <= crop_t:
+            raise ValueError("Computed ocr_near region falls outside captured bounds")
+        cropped = img.crop((crop_l, crop_t, crop_r, crop_b))
+        reg_ox, reg_oy = origin_x + crop_l, origin_y + crop_t
+        region_out = {"left": reg_ox, "top": reg_oy, "width": crop_r - crop_l, "height": crop_b - crop_t}
 
-    img, origin_x, origin_y, _ = grab_window_or_screen(
-        monitor_id=monitor_id,
-        hwnd=hwnd,
-        capture_occluded=capture_occluded,
-    )
-    crop_l = max(0, cx - rx - origin_x)
-    crop_t = max(0, cy - ry - origin_y)
-    crop_r = min(img.width, cx + rx - origin_x)
-    crop_b = min(img.height, cy + ry - origin_y)
-    if crop_r <= crop_l or crop_b <= crop_t:
-        raise ValueError("Computed ocr_near region falls outside captured bounds")
-
-    cropped = img.crop((crop_l, crop_t, crop_r, crop_b))
     res = ocr_image(
         img=cropped,
-        origin_x=origin_x + crop_l,
-        origin_y=origin_y + crop_t,
+        origin_x=reg_ox,
+        origin_y=reg_oy,
         language=language,
         compact=compact,
         cache_key=int(hwnd) if hwnd is not None else 0,
     )
     res["anchor"] = {"x": cx, "y": cy}
-    res["region"] = {
-        "left": origin_x + crop_l,
-        "top": origin_y + crop_t,
-        "width": crop_r - crop_l,
-        "height": crop_b - crop_t,
-    }
+    res["region"] = region_out
     return res
 
 
-def get_cached_ocr_point(cache_key: int, ocr_index: int) -> tuple[int, int]:
-    """Resolve a previously returned `[idx]` OCR line into physical screen (x, y) coordinates."""
-    lines = _OCR_CACHE.get(cache_key)
-    if not lines:
-        raise LookupError(f"No cached OCR snapshot for cache_key={cache_key}; call desktop_ocr first")
+def get_cached_ocr_point(cache_key: int, ocr_index: int, snapshot_id: int | None = None) -> tuple[int, int]:
+    """Resolve an `[idx]` line of an OCR result into screen (x, y).
+
+    Without `snapshot_id` the latest explicit OCR of that window is used. Text searches and
+    waits never replace it.
+    """
+    wanted = snapshot_id if snapshot_id is not None else _LATEST.get(cache_key)
+    snapshot = _SNAPSHOTS.get(wanted) if wanted is not None else None
+    if not snapshot or not snapshot["lines"]:
+        raise LookupError(
+            f"No cached OCR snapshot (cache_key={cache_key}, snapshot_id={snapshot_id}); call desktop_ocr first"
+        )
+    lines = snapshot["lines"]
     if ocr_index < 0 or ocr_index >= len(lines):
         raise IndexError(f"ocr_index={ocr_index} out of range 0..{len(lines) - 1}")
-    c = lines[ocr_index]["center"]
-    return int(c["x"]), int(c["y"])
+    center = lines[ocr_index]["center"]
+    return int(center["x"]), int(center["y"])
 
 
-def _extract_text_matches(res: dict[str, Any], needle: str, match_case: bool) -> list[dict[str, Any]]:
-    matches: list[dict[str, Any]] = []
-    for line in res["lines"]:
-        line_txt = line["text"] if match_case else line["text"].lower()
-        if needle in line_txt:
-            word_match = None
-            if " " not in needle.strip():
-                for w in line.get("words", []):
-                    w_txt = w["text"] if match_case else w["text"].lower()
-                    if needle in w_txt:
-                        word_match = {"text": w["text"], "x": w["x"], "y": w["y"]}
-                        break
-            if word_match is not None:
-                matches.append(word_match)
-            else:
-                matches.append(
-                    {"text": line["text"], "x": line["center"]["x"], "y": line["center"]["y"]}
-                )
-    return matches
+# --- text search -------------------------------------------------------------------------
+
+
+def _fold(text: str, match_case: bool) -> str:
+    folded = text.translate(_HOMOGLYPHS)
+    return folded if match_case else folded.lower()
+
+
+def _matches_in_words(words: list[dict[str, Any]], needle: str, match_case: bool, fuzzy: bool) -> list[list[dict[str, Any]]]:
+    """Runs of consecutive words that contain `needle` (already folded, single spaces)."""
+    folded = [_fold(w["text"], match_case) for w in words]
+    joined = " ".join(folded)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for part in folded:
+        spans.append((start, start + len(part)))
+        start += len(part) + 1
+
+    found: list[list[dict[str, Any]]] = []
+    for match in re.finditer(re.escape(needle), joined):
+        run = [w for w, (a, b) in zip(words, spans, strict=True) if a < match.end() and b > match.start()]
+        if run:
+            found.append(run)
+    if found or not fuzzy or len(needle) < 6:
+        return found
+
+    size = needle.count(" ") + 1
+    for i in range(len(words) - size + 1):
+        candidate = " ".join(folded[i : i + size])
+        if abs(len(candidate) - len(needle)) <= 2 and SequenceMatcher(None, needle, candidate).ratio() >= 0.84:
+            found.append(words[i : i + size])
+    return found
+
+
+def _find_in_lines(
+    lines: list[dict[str, Any]], text: str, origin_x: int, origin_y: int, match_case: bool, fuzzy: bool
+) -> list[dict[str, Any]]:
+    needle = " ".join(_fold(text, match_case).split())
+    results: list[dict[str, Any]] = []
+    # Exact hits first across every reading; fuzzy only when nothing matched exactly.
+    for use_fuzzy in (False, True) if fuzzy else (False,):
+        for line in lines:
+            for words in (line["words"], *line["alt"]):
+                for run in _matches_in_words(words, needle, match_case, use_fuzzy):
+                    center = _center(_screen_rect(run, origin_x, origin_y))
+                    if any(abs(center["x"] - r["x"]) < 12 and abs(center["y"] - r["y"]) < 12 for r in results):
+                        continue
+                    results.append({"text": " ".join(w["text"] for w in run), **center})
+        if results:
+            break
+    return results
 
 
 def find_text_center(
@@ -424,50 +544,52 @@ def find_text_center(
     match_case: bool = False,
     index: int = 0,
     capture_occluded: bool = False,
+    fuzzy: bool = True,
+    enhance: bool = True,
+    frame: tuple[Image.Image, int, int] | None = None,
 ) -> dict[str, Any]:
-    """Find the screen center (x, y) of visible text using fast Windows OCR (with contrast-enhanced retry)."""
-    needle = text if match_case else text.lower()
-    if not needle.strip():
+    """Find the screen center of the matched words (with a contrast-enhanced retry)."""
+    if not text.strip():
         raise ValueError("text must not be empty")
-
-    img, origin_x, origin_y, _ = grab_window_or_screen(
-        monitor_id=monitor_id,
-        region=region,
-        hwnd=hwnd,
-        capture_occluded=capture_occluded,
-    )
-    ckey = int(hwnd) if hwnd is not None else 0
-    res = ocr_image(
-        img=img,
-        origin_x=origin_x,
-        origin_y=origin_y,
-        language=language,
-        include_words=True,
-        compact=False,
-        cache_key=ckey,
-    )
-    matches = _extract_text_matches(res, needle, match_case)
-    if (index < 0 or index >= len(matches)) and not res.get("enhanced"):
-        enh_res = ocr_image(
-            img=img,
-            origin_x=origin_x,
-            origin_y=origin_y,
-            language=language,
-            include_words=True,
-            compact=False,
-            cache_key=ckey,
-            force_enhance=True,
+    t0 = time.perf_counter()
+    if frame is None:
+        img, origin_x, origin_y, _ = grab_window_or_screen(
+            monitor_id=monitor_id, region=region, hwnd=hwnd, capture_occluded=capture_occluded
         )
-        enh_matches = _extract_text_matches(enh_res, needle, match_case)
-        if len(enh_matches) > len(matches):
-            res = enh_res
-            matches = enh_matches
+    else:
+        img, origin_x, origin_y = frame
 
-    if index < 0 or index >= len(matches):
+    lines, enhanced = _read_lines(img, language, enhance_fallback=enhance)
+    matches = _find_in_lines(lines, text, origin_x, origin_y, match_case, fuzzy)
+    if enhance and not enhanced and not 0 <= index < len(matches):
+        retry_lines, _ = _read_lines(img, language, force_enhance=True)
+        retry = _find_in_lines(retry_lines, text, origin_x, origin_y, match_case, fuzzy)
+        if len(retry) > len(matches):
+            matches = retry
+
+    if not 0 <= index < len(matches):
         raise LookupError(f"Text {text!r} (index={index}) not found via OCR (matches={len(matches)})")
-    chosen = matches[index]
-    chosen["elapsed_ms"] = res["elapsed_ms"]
-    return chosen
+    return {**matches[index], "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+
+def first_visible_text(
+    texts: list[str],
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    region: dict[str, int] | None = None,
+    capture_occluded: bool = False,
+) -> str | None:
+    """Return the first of `texts` that is on screen, reading the screen once."""
+    img, origin_x, origin_y, _ = grab_window_or_screen(
+        monitor_id=monitor_id, region=region, hwnd=hwnd, capture_occluded=capture_occluded
+    )
+    lines, _ = _read_lines(img, None)
+    return next((t for t in texts if _find_in_lines(lines, t, origin_x, origin_y, False, True)), None)
+
+
+def _grab_with_digest(**grab: Any) -> tuple[tuple[Image.Image, int, int], bytes]:
+    img, origin_x, origin_y, _ = grab_window_or_screen(**grab)
+    return (img, origin_x, origin_y), hashlib.blake2b(img.tobytes(), digest_size=16).digest()
 
 
 def wait_for_text(
@@ -479,37 +601,45 @@ def wait_for_text(
     poll_ms: int = 250,
     match_case: bool = False,
     capture_occluded: bool = False,
+    language: str | None = None,
 ) -> dict[str, Any]:
-    """Poll OCR until target text appears in a window or screen region."""
-    deadline = time.perf_counter() + max(0.1, min(timeout_ms, 20000) / 1000.0)
-    poll_s = max(0.08, min(poll_ms, 2000) / 1000.0)
+    """Poll until text appears. OCR runs only when the picture changed.
+
+    A new frame gets the quick pass; once it has settled (or time is up) it also gets the
+    enhanced pass, once.
+    """
     start = time.perf_counter()
+    deadline = start + max(0.1, min(timeout_ms, 20000) / 1000.0)
+    poll_s = max(0.08, min(poll_ms, 2000) / 1000.0)
+    last_digest: bytes | None = None
+    enhanced_done = False
     while True:
-        try:
-            hit = find_text_center(
-                text=text,
-                hwnd=hwnd,
-                monitor_id=monitor_id,
-                region=region,
-                match_case=match_case,
-                index=0,
-                capture_occluded=capture_occluded,
-            )
-            return {
-                "found": True,
-                "text": hit["text"],
-                "x": hit["x"],
-                "y": hit["y"],
-                "elapsed_ms": round((time.perf_counter() - start) * 1000),
-            }
-        except LookupError:
-            pass
-        if time.perf_counter() >= deadline:
-            return {
-                "found": False,
-                "text": text,
-                "elapsed_ms": round((time.perf_counter() - start) * 1000),
-            }
+        check_abort()
+        frame, digest = _grab_with_digest(
+            monitor_id=monitor_id, region=region, hwnd=hwnd, capture_occluded=capture_occluded
+        )
+        expired = time.perf_counter() >= deadline
+        changed = digest != last_digest
+        if changed:
+            enhanced_done = False
+        if changed or not enhanced_done:
+            enhance = not changed or expired
+            try:
+                hit = find_text_center(
+                    text=text, match_case=match_case, language=language, enhance=enhance, frame=frame
+                )
+                return {
+                    "found": True,
+                    "text": hit["text"],
+                    "x": hit["x"],
+                    "y": hit["y"],
+                    "elapsed_ms": round((time.perf_counter() - start) * 1000),
+                }
+            except LookupError:
+                enhanced_done = enhance
+        last_digest = digest
+        if expired:
+            return {"found": False, "text": text, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
         interruptible_sleep(poll_s)
 
 
@@ -522,34 +652,26 @@ def wait_for_text_gone(
     poll_ms: int = 250,
     match_case: bool = False,
     capture_occluded: bool = False,
+    language: str | None = None,
 ) -> dict[str, Any]:
-    """Poll OCR until target text disappears from a window or screen region."""
-    deadline = time.perf_counter() + max(0.1, min(timeout_ms, 20000) / 1000.0)
-    poll_s = max(0.08, min(poll_ms, 2000) / 1000.0)
+    """Poll until text disappears (exact matching only, so look-alikes do not keep it "visible")."""
     start = time.perf_counter()
+    deadline = start + max(0.1, min(timeout_ms, 20000) / 1000.0)
+    poll_s = max(0.08, min(poll_ms, 2000) / 1000.0)
+    last_digest: bytes | None = None
     while True:
-        try:
-            find_text_center(
-                text=text,
-                hwnd=hwnd,
-                monitor_id=monitor_id,
-                region=region,
-                match_case=match_case,
-                index=0,
-                capture_occluded=capture_occluded,
-            )
-        except LookupError:
-            return {
-                "gone": True,
-                "text": text,
-                "elapsed_ms": round((time.perf_counter() - start) * 1000),
-            }
+        check_abort()
+        frame, digest = _grab_with_digest(
+            monitor_id=monitor_id, region=region, hwnd=hwnd, capture_occluded=capture_occluded
+        )
+        if digest != last_digest:
+            try:
+                find_text_center(text=text, match_case=match_case, language=language, fuzzy=False, frame=frame)
+            except LookupError:
+                return {"gone": True, "text": text, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
+            last_digest = digest
         if time.perf_counter() >= deadline:
-            return {
-                "gone": False,
-                "text": text,
-                "elapsed_ms": round((time.perf_counter() - start) * 1000),
-            }
+            return {"gone": False, "text": text, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
         interruptible_sleep(poll_s)
 
 
@@ -573,7 +695,6 @@ def scroll_until_text(
 ) -> dict[str, Any]:
     """Scroll repeatedly until `text` becomes visible via OCR, optionally clicking it with optional offset."""
     from .input_ctrl import mouse_click, mouse_scroll
-    from .overlay import check_abort
 
     steps = max(1, min(int(max_scrolls), 30))
     settle_s = max(0.05, min(int(settle_ms), 2000) / 1000.0)

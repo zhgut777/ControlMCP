@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import time
 from typing import Any
 
 _PARAM_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -23,19 +25,34 @@ def _load_all() -> dict[str, dict[str, Any]]:
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("top level is not an object")
+    except ValueError as exc:  # keep the damaged file: saving now would erase every macro
+        backup = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}.bak")
+        shutil.copy2(path, backup)
+        raise RuntimeError(
+            f"Macro file {path} is damaged ({exc}). A copy was saved to {backup}; "
+            "fix or remove the original file."
+        ) from exc
+    return data
 
 
 def _save_all(data: dict[str, dict[str, Any]]) -> None:
     path = get_macros_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp = path.with_name(f"{path.name}.tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temp, path)
+
+
+_ESCAPED = "\x00param\x00"
 
 
 def _expand_value(val: Any, params: dict[str, Any]) -> Any:
+    if isinstance(val, str) and "$${" in val:  # `$${name}` stays a literal `${name}`
+        expanded = _expand_value(val.replace("$${", _ESCAPED), params)
+        return str(expanded).replace(_ESCAPED, "${")
     if isinstance(val, str):
         full = _PARAM_RE.fullmatch(val.strip())
         if full:

@@ -2,55 +2,95 @@
 
 Локальный MCP-сервер для Windows (`stdio`), позволяющий ИИ-агенту считывать экран и управлять компьютером.
 
-## Возможности (47 инструментов)
+## Инструменты (17)
 
-- **Пакетное выполнение, запуск программ и быстрое чтение экрана**:
-  - `desktop_ensure_window` — идемпотентно находит или запускает приложение/URL, ждёт окно, раскладывает рядом с чатом и сразу возвращает `hwnd` + `desktop_window_state` за **1 вызов**.
-  - `desktop_list_apps` / `desktop_launch_app` — поиск и мгновенный запуск установленных/открытых приложений Windows (`App Paths` + Меню «Пуск») без `Win+R`.
-  - `desktop_window_state` — компактный снимок состояния окна за 1 вызов (`focused_element`, фильтрованное без дублей дерево UIA `[0] ... @ x,y` с тайм-бюджетом и защитой от `COMError`, опционально OCR).
-  - `desktop_batch` — выполняет до 50 шагов за **один вызов MCP** с замером `elapsed_ms`, переменными между шагами (`save_as`, `$last_hwnd`, `$last_dialog`, `$last_x + N`), смещениями `offset_x/y`, плоскими регионами `left/top/width/height`, отсечением шапки окна/браузера (`content_only=true`, `exclude_top_px`), алиасами параметров (`start_x/end_x`, `delta`/`amount`+`direction`), условиями (`if_text_exists`, `if_window_exists`), `optional: true`, `retries`, `capture_region` / `grid=true` и структурированным JSON при ошибке шага (`ok: false`, `failed_step`, `error`, частичные `results`).
-  - `desktop_macro` — сохранение и запуск переиспользуемых параметризованных макросов (`${param}`) поверх `desktop_batch`.
-  - `desktop_get_logs` — чтение последних записей ротируемого лога сервера (`~/.desktop_mcp/server.log`) с фильтром по уровню (`INFO` / `ERROR`).
-  - `desktop_ocr` / `desktop_ocr_near` — офлайн-OCR Windows (`Windows.Media.Ocr` с тёплым движком): компактный вывод `[idx] text @ x,y`, OCR вокруг якоря, `diff_from_previous=true` и захват перекрытых окон (`capture_occluded=true`).
-  - `desktop_find_image`, `desktop_scroll_until` — поиск иконок по шаблону и авто-скролл до появления текста/картинки с опциональным кликом.
-  - `desktop_get_pixel`, `desktop_wait_stable`, `wait_content_ready`, `desktop_wait_cursor_idle` — проверка цвета пикселя, стабилизации кадра, непустого рендера (графики/React) и занятости курсора.
-  - `desktop_open_url` — мгновенное открытие URL в Chrome без ввода в адресную строку.
-- **Видимость чата Antigravity, безопасность и раскладка**:
-  - `desktop_arrange_workspace` — размещает окно Antigravity сбоку (`~30%`), а целевое окно — в остальной области (`~70%`), либо разносит их по разным мониторам (`chat_monitor_id`, `target_monitor_id`).
-  - `desktop_safety_policy` — защита окна чата (`protect_chat`), запретные области экрана (`protected_regions`) и подтверждение опасных горячих клавиш (`confirm_dangerous`).
-  - `desktop_overlay` — HiDPI клик-прозрачный оверлей (скрыт от OCR/скриншотов через `WDA_EXCLUDEFROMCAPTURE`) с немедленным прерыванием операций по физическому нажатию `ESC` (`start` / `stop` / `reset` / `status`).
-  - `desktop_set_topmost`, `desktop_restore_layout` — закрепление окна поверх других и восстановление исходной раскладки.
-- **Экран и мониторы**:
-  - `desktop_get_monitors` — список мониторов, координаты и DPI-масштаб.
-  - `desktop_capture_screen` — снимок всего виртуального рабочего стола, отдельного монитора или области (`jpeg` / `webp` / `png`, `grayscale`, маркер курсора, `grid=true`, `return_image=false` при сохранении для субагента).
-  - `desktop_capture_window` — снимок конкретного окна по `hwnd` (при `capture_occluded=true` использует `Windows.Graphics.Capture` с fallback на `PrintWindow`).
-- **Окна, диалоги, процессы и Windows UI Automation**:
-  - `desktop_list_windows`, `desktop_focus_window`, `desktop_window_action`, `desktop_wait_dialog` (модальные и дочерние диалоги процесса), `desktop_handle_file_dialog` (автозаполнение диалогов «Открыть/Сохранить» `#32770`).
-  - `desktop_process_control` — список процессов, проверка зависания окна (`IsHungAppWindow`) и завершение процесса.
-  - `desktop_get_ui_tree`, `desktop_find_elements`, `desktop_window_state`, `desktop_uia_read` — чтение дерева, значений, чекбоксов, списков и таблиц (`GridPattern`) без кликов.
-  - `desktop_uia_invoke` (в т.ч. по `element_index`), `desktop_uia_set_value`, `desktop_uia_scroll` (`ScrollPattern` / `ScrollIntoView`).
-- **Мышь, клавиатура и буфер обмена**:
-  - `desktop_get_cursor_pos`, `desktop_mouse_move`, `desktop_mouse_click` (`(x, y)`, `hwnd` + `relative=true`, `element_index`, `ocr_index`, `offset_x/y`, `modifiers`), `desktop_mouse_drag`, `desktop_mouse_scroll`.
-  - `desktop_type_text` (`paste=true`), `desktop_press_hotkey` (`confirm_dangerous`), `desktop_keyboard_layout` (получение/переключение `en` / `ru` / KLID).
-  - `desktop_clipboard_get`, `desktop_clipboard_set`, `desktop_clipboard_extra` (`set_image`, `set_files`, `get_files`), `desktop_wait`.
+| Инструмент | Что делает |
+|---|---|
+| `desktop_app` | `ensure` (найти или открыть окно, разложить, вернуть `hwnd` и элементы), `launch`, `open_url`, `list` |
+| `desktop_window` | `list`, `focus`, `minimize`, `maximize`, `restore`, `close`, `arrange`, `set_topmost`, `restore_layout` |
+| `desktop_ui` | чтение UI Automation: `state`, `tree`, `find`, `read` |
+| `desktop_ui_action` | `invoke`, `set_value`, `scroll` без наведения мыши |
+| `desktop_ocr` | офлайн-OCR (русский и английский вместе), в том числе вокруг якоря или точки |
+| `desktop_screenshot` | снимок окна, монитора или области |
+| `desktop_find_image` | поиск значка по шаблону |
+| `desktop_mouse` | `click`, `move`, `drag`, `scroll`, `down`, `up`, `position` |
+| `desktop_keyboard` | `type`, `hotkey`, `get_layout`, `set_layout` |
+| `desktop_clipboard` | `get`, `set`, `get_files`, `set_files`, `set_image` |
+| `desktop_wait` | `time`, `stable`, `content`, `text`, `text_gone`, `window`, `window_closed`, `image`, `pixel`, `cursor_idle`, `dialog` |
+| `desktop_scroll_until` | прокрутка до текста или картинки |
+| `desktop_file_dialog` | заполнение диалога «Открыть/Сохранить» |
+| `desktop_process` | `list`, `is_hung`, `kill` |
+| `desktop_batch` | до 50 шагов за один вызов |
+| `desktop_macro` | сохранённые пакеты с `${param}` (`$${param}` — буквально) |
+| `desktop_control` | `status`, `start`, `stop`, `update`, `abort`, `reset`, `policy`, `monitors`, `logs` |
 
-## Переменные окружения (опционально)
+## Правила `desktop_batch`
 
-По умолчанию открыт **полный доступ** ко всем окнам. При желании поведение можно настроить в `mcp_config.json` через `env`:
-- `DESKTOP_MCP_DRY_RUN=1` — режим симуляции без реальных кликов и ввода текста.
-- `DESKTOP_MCP_OVERLAY=1` — автоматический показ экранного оверлея и прослушивание `ESC` при управлении ПК (`0` — выключить автопоказ).
-- `DESKTOP_MCP_MACROS_FILE=C:\path\to\macros.json` — путь к файлу сохранённых макросов `desktop_macro` (по умолчанию `~/.desktop_mcp/macros.json`).
-- `DESKTOP_MCP_LOG_FILE=C:\path\to\server.log` — переопределение пути лог-файла сервера (по умолчанию включён ротируемый `~/.desktop_mcp/server.log`, задайте `off` для отключения).
-- `DESKTOP_MCP_PROTECT_CHAT=1` — запрещать клики/перетаскивания по окну Antigravity.
-- `DESKTOP_MCP_PROTECTED_REGION=0,0,900,2000` — запретная область координат (можно несколько через `;`).
-- `DESKTOP_MCP_CONFIRM_DANGEROUS=1` — требовать `confirm_dangerous=true` для опасных хоткеев (`Alt+F4`, `Shift+Delete`, `Win+L`).
-- `DESKTOP_MCP_LOG_LEVEL=INFO` — уровень логирования в `stderr`.
-- `DESKTOP_MCP_LOG_FILE=C:\path\to\desktop_mcp.log` — запись аудит-лога в файл.
-- `DESKTOP_MCP_BLOCKED_PROCESSES=keepass.exe,1password.exe` — чёрный список процессов.
-- `DESKTOP_MCP_ALLOWED_PROCESSES=notepad.exe,chrome.exe` — белый список процессов.
+- Переменные: `$last_hwnd`, `$last_dialog`, `$last_x`, `$last_y` и имена из `save_as`. Прочий текст с `$` (например `$HOME`) остаётся как есть, `$$name` — всегда буквально.
+- Неудачный шаг ожидания или поиска **останавливает пакет**, если у него нет `optional: true`. Исключение: `wait_stable`, когда экран вообще не менялся.
+- При ошибке к ответу прикладывается снимок экрана (`capture_on_error=false` отключает).
+- У `window_action` операция задаётся ключом `operation`.
+- Неизвестные ключи шага перечисляются в `ignored_keys`.
 
-## Запуск и тесты
+## Безопасность
+
+- **ESC** на физической клавиатуре останавливает автоматизацию во время действий и ещё 60 секунд после последнего. Продолжить может только пользователь: **Ctrl+Alt+R**. Агент снимает лишь ту блокировку, которую поставил сам.
+- Настройки из переменных окружения агент может только ужесточить.
+- С `DESKTOP_MCP_CONFIRM_DANGEROUS=1` опасные сочетания (`Alt+F4`, `Shift+Delete`, `Ctrl+Alt+Delete`, `Win+L`) требуют вашего «Да» в системном окне.
+- `protect_chat` запрещает клики, ввод с клавиатуры и действия UIA в окне Antigravity.
+- Списки процессов проверяются по окну под курсором; запрещённые окна на снимках экрана закрашиваются.
+
+## Переменные окружения (задаются в `env` файла `mcp_config.json`)
+
+| Переменная | Значение |
+|---|---|
+| `DESKTOP_MCP_PROTECT_CHAT=1` | защищать окно Antigravity |
+| `DESKTOP_MCP_PROTECTED_REGION=0,0,900,2000` | запретные области (несколько через `;`) |
+| `DESKTOP_MCP_CONFIRM_DANGEROUS=1` | подтверждать опасные сочетания клавиш |
+| `DESKTOP_MCP_BLOCKED_PROCESSES=keepass.exe` | чёрный список процессов |
+| `DESKTOP_MCP_ALLOWED_PROCESSES=notepad.exe,chrome.exe` | белый список процессов |
+| `DESKTOP_MCP_DRY_RUN=1` | симуляция без кликов и ввода |
+| `DESKTOP_MCP_OVERLAY=0` | не показывать рамку (ESC при этом работает) |
+| `DESKTOP_MCP_ESC_ARM_SECONDS=60` | сколько секунд ESC действует после последнего действия |
+| `DESKTOP_MCP_ALLOW_AGENT_RESET=1` | разрешить агенту снимать блокировку ESC |
+| `DESKTOP_MCP_MACROS_FILE` | файл макросов (по умолчанию `~/.desktop_mcp/macros.json`) |
+| `DESKTOP_MCP_LOG_FILE` | файл лога (по умолчанию `~/.desktop_mcp/server.log`, `off` отключает) |
+| `DESKTOP_MCP_LOG_LEVEL=INFO` | уровень лога |
+
+## Переход с версии 0.1 (47 инструментов)
+
+Имена шагов `desktop_batch` не менялись, сохранённые макросы работают.
+
+| Было | Стало |
+|---|---|
+| `desktop_ensure_window`, `desktop_launch_app`, `desktop_open_url`, `desktop_list_apps` | `desktop_app` |
+| `desktop_list_windows`, `desktop_focus_window`, `desktop_window_action`, `desktop_arrange_workspace`, `desktop_set_topmost`, `desktop_restore_layout` | `desktop_window` |
+| `desktop_window_state`, `desktop_get_ui_tree`, `desktop_find_elements`, `desktop_uia_read` | `desktop_ui` |
+| `desktop_uia_invoke`, `desktop_uia_set_value`, `desktop_uia_scroll` | `desktop_ui_action` |
+| `desktop_ocr_near` | `desktop_ocr` (с `anchor_text` или `x`, `y`) |
+| `desktop_capture_screen`, `desktop_capture_window` | `desktop_screenshot` |
+| `desktop_mouse_move`, `desktop_mouse_click`, `desktop_mouse_drag`, `desktop_mouse_scroll`, `desktop_get_cursor_pos` | `desktop_mouse` |
+| `desktop_type_text`, `desktop_press_hotkey`, `desktop_keyboard_layout` | `desktop_keyboard` |
+| `desktop_clipboard_get`, `desktop_clipboard_set`, `desktop_clipboard_extra` | `desktop_clipboard` |
+| `desktop_wait_stable`, `desktop_wait_cursor_idle`, `desktop_wait_dialog`, `desktop_get_pixel` | `desktop_wait` |
+| `desktop_handle_file_dialog` | `desktop_file_dialog` |
+| `desktop_process_control` | `desktop_process` |
+| `desktop_overlay`, `desktop_safety_policy`, `desktop_get_logs`, `desktop_get_monitors` | `desktop_control` |
+
+## Установка и тесты
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m pip install -r requirements.lock
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e .[dev]
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+```powershell
+.\.venv\Scripts\ruff.exe check src tests
 ```

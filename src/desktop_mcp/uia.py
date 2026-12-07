@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import deque
-import ctypes
 from ctypes import wintypes
 import time
 from typing import Any
@@ -11,6 +10,7 @@ from typing import Any
 import uiautomation as auto
 
 from .overlay import check_abort, interruptible_sleep
+from .safety import check_point_allowed, check_window_allowed
 
 from .winapi import (
     GW_OWNER,
@@ -26,6 +26,7 @@ from .winapi import (
     get_window_rect,
     get_window_title,
     get_work_area,
+    is_input_blocked_by_elevation,
     is_window_maximized,
     kernel32,
     move_resize_window,
@@ -150,6 +151,24 @@ def focus_window(hwnd: int, restore_if_minimized: bool = True) -> dict[str, Any]
         "title": get_window_title(hwnd),
         "focused": ok or int(user32.GetForegroundWindow() or 0) == int(hwnd),
     }
+
+
+def ensure_focus(hwnd: int, restore_if_minimized: bool = True) -> None:
+    """Focus `hwnd` or raise, so that input never lands in some other window."""
+    for attempt in range(3):
+        if focus_window(hwnd, restore_if_minimized=restore_if_minimized).get("focused"):
+            break
+        interruptible_sleep(0.05 * (attempt + 1))
+    else:
+        raise RuntimeError(
+            f"Could not bring window hwnd={hwnd} to the foreground; no input was sent. "
+            "Close blocking menus/dialogs or ask the user to click the window."
+        )
+    if is_input_blocked_by_elevation(hwnd):
+        raise PermissionError(
+            f"Window hwnd={hwnd} runs as administrator and this server does not: "
+            "Windows would silently drop the input."
+        )
 
 
 def window_action(hwnd: int, action: str) -> dict[str, Any]:
@@ -659,6 +678,7 @@ def uia_set_value(
 
 
 _ELEMENT_CACHE: dict[int, list[dict[str, Any]]] = {}
+_ELEMENT_WINDOW_RECT: dict[int, tuple[int, int, int, int]] = {}
 
 
 def get_window_state(
@@ -762,6 +782,7 @@ def get_window_state(
                         continue
 
             _ELEMENT_CACHE[target_hwnd] = cached
+            _ELEMENT_WINDOW_RECT[target_hwnd] = (l, t, r, b)
             state["element_count"] = len(cached)
             state["elements_compact"] = lines
             if timed_out:
@@ -777,14 +798,36 @@ def get_window_state(
     return state
 
 
-def get_cached_element(hwnd: int, element_index: int) -> dict[str, Any]:
-    """Return cached element metadata from the latest `get_window_state` snapshot for `hwnd`."""
+def _snapshot_element(hwnd: int, element_index: int) -> dict[str, Any]:
     elements = _ELEMENT_CACHE.get(int(hwnd))
     if not elements:
-        raise LookupError(f"No cached UI elements for hwnd={hwnd}; call desktop_window_state first")
+        raise LookupError(f"No cached UI elements for hwnd={hwnd}; call desktop_ui(mode='state') first")
     if element_index < 0 or element_index >= len(elements):
         raise IndexError(f"element_index={element_index} out of range 0..{len(elements) - 1}")
     return elements[element_index]
+
+
+def get_cached_element(hwnd: int, element_index: int) -> dict[str, Any]:
+    """Element `[element_index]` of the latest snapshot, with its position brought up to date."""
+    info = _snapshot_element(hwnd, element_index)
+    saved = _ELEMENT_WINDOW_RECT.get(int(hwnd))
+    if saved is None:
+        return info
+    try:
+        now = get_window_rect(hwnd)
+    except OSError:
+        return info
+    if now == saved:
+        return info
+    same_size = (now[2] - now[0], now[3] - now[1]) == (saved[2] - saved[0], saved[3] - saved[1])
+    if same_size and "center" in info:
+        dx, dy = now[0] - saved[0], now[1] - saved[1]
+        return {**info, "center": {"x": info["center"]["x"] + dx, "y": info["center"]["y"] + dy}}
+    with auto.UIAutomationInitializerInThread():  # resized: the layout may have reflowed
+        fresh = _serialize_control(_find_live_control_for_cached(hwnd, info))
+    if "center" not in fresh:
+        raise LookupError(f"Element {element_index} is no longer visible; take a new snapshot")
+    return fresh
 
 
 def click_by_index(
@@ -798,6 +841,7 @@ def click_by_index(
 
     info = get_cached_element(hwnd, element_index)
     center = info["center"]
+    check_point_allowed(center["x"], center["y"])
     res = mouse_click(x=center["x"], y=center["y"], button=button, clicks=clicks)
     return {"element_index": element_index, "name": info["name"], **res}
 
@@ -808,7 +852,8 @@ def set_value_by_index(hwnd: int, element_index: int, value: str) -> dict[str, A
 
     info = get_cached_element(hwnd, element_index)
     center = info["center"]
-    focus_window(hwnd)
+    ensure_focus(hwnd)
+    check_point_allowed(center["x"], center["y"])
     mouse_click(x=center["x"], y=center["y"], button="left", clicks=1)
     press_hotkey(["ctrl", "a"])
     typed = type_text(value)
@@ -827,20 +872,28 @@ def _find_live_control_for_cached(hwnd: int, info: dict[str, Any], max_depth: in
     queue: deque[tuple[auto.Control, int]] = deque([(root, 0)])
     visited = 0
     best_ctrl: auto.Control | None = None
+    deadline = time.perf_counter() + 4.0
     while queue and visited < 1500:
         ctrl, depth = queue.popleft()
         visited += 1
+        if visited % 20 == 0:
+            check_abort()
+            if time.perf_counter() >= deadline:
+                break
         if depth > 0:
-            if (ctrl.ControlTypeName or "") == target_type and (ctrl.Name or "") == target_name:
-                if target_aid and (ctrl.AutomationId or "") == target_aid:
-                    return ctrl
-                rect = ctrl.BoundingRectangle
-                cx = (int(rect.left) + int(rect.right)) // 2
-                cy = (int(rect.top) + int(rect.bottom)) // 2
-                if tx is not None and abs(cx - int(tx)) <= 6 and abs(cy - int(ty)) <= 6:
-                    return ctrl
-                if best_ctrl is None:
-                    best_ctrl = ctrl
+            try:
+                if (ctrl.ControlTypeName or "") == target_type and (ctrl.Name or "").strip() == target_name.strip():
+                    if target_aid and (ctrl.AutomationId or "") == target_aid:
+                        return ctrl
+                    rect = ctrl.BoundingRectangle
+                    cx = (int(rect.left) + int(rect.right)) // 2
+                    cy = (int(rect.top) + int(rect.bottom)) // 2
+                    if tx is not None and abs(cx - int(tx)) <= 6 and abs(cy - int(ty)) <= 6:
+                        return ctrl
+                    if best_ctrl is None:
+                        best_ctrl = ctrl
+            except Exception:
+                continue
         if depth < max_depth:
             try:
                 for child in ctrl.GetChildren():
@@ -872,6 +925,7 @@ def _invoke_control_native_or_click(ctrl: auto.Control, info: dict[str, Any], fa
     if fallback_click and center:
         from .input_ctrl import mouse_click
 
+        check_point_allowed(center["x"], center["y"])
         mouse_click(x=center["x"], y=center["y"], button="left", clicks=1)
         return {**info, "invoked_via": "mouse_click_fallback"}
     raise RuntimeError(f"Element {info['control_type']} ({info['name']!r}) has no supported invoke pattern")
@@ -884,7 +938,7 @@ def uia_invoke_by_index(
 ) -> dict[str, Any]:
     """Invoke/toggle/select cached element `[element_index]` natively via UIA, falling back to click."""
     ensure_dpi_aware()
-    info = get_cached_element(hwnd, element_index)
+    info = _snapshot_element(hwnd, element_index)
     with auto.UIAutomationInitializerInThread():
         auto.SetGlobalSearchTimeout(1.0)
         ctrl = _find_live_control_for_cached(hwnd, info)
@@ -909,8 +963,7 @@ def uia_read_control(
         if element_index is not None:
             if hwnd is None:
                 raise ValueError("hwnd is required when reading by element_index")
-            cached = get_cached_element(hwnd, element_index)
-            ctrl = _find_live_control_for_cached(hwnd, cached)
+            ctrl = _find_live_control_for_cached(hwnd, _snapshot_element(hwnd, element_index))
         else:
             ctrl = _locate_control(hwnd, name, control_type, automation_id, index)
 
@@ -955,7 +1008,7 @@ def uia_scroll_control(
         if element_index is not None:
             if hwnd is None:
                 raise ValueError("hwnd is required when scrolling by element_index")
-            ctrl = _find_live_control_for_cached(hwnd, get_cached_element(hwnd, element_index))
+            ctrl = _find_live_control_for_cached(hwnd, _snapshot_element(hwnd, element_index))
         elif any([name, control_type, automation_id]):
             ctrl = _locate_control(hwnd, name, control_type, automation_id, index)
         else:
@@ -1068,62 +1121,75 @@ def wait_dialog(
         interruptible_sleep(poll_s)
 
 
+_FILENAME_IDS = {"1148", "1001", "1152"}  # open, save, folder picker
+_FILENAME_LABELS = ("имя файла", "имя папки", "папка:", "file name", "filename", "folder name", "folder:")
+
+
+def _find_filename_field(dialog_hwnd: int) -> dict[str, Any] | None:
+    edits = find_ui_elements(hwnd=dialog_hwnd, control_type="EditControl", max_depth=6, max_results=20)
+    by_id = next((e for e in edits if str(e.get("automation_id")) in _FILENAME_IDS), None)
+    if by_id is not None:
+        return by_id
+    return next(
+        (e for e in edits if any(k in (e.get("name") or "").lower() for k in _FILENAME_LABELS)), None
+    )
+
+
 def handle_file_dialog(
     path: str,
     hwnd: int | None = None,
     submit: bool = True,
     timeout_ms: int = 4000,
 ) -> dict[str, Any]:
-    """Fill a native Windows #32770 Open/Save file dialog's filename box and optionally confirm it."""
+    """Fill a native Windows #32770 Open/Save file dialog's filename box and optionally confirm it.
+
+    Only dialogs belonging to `hwnd` are considered, and only ones that have a file-name
+    field, so a confirmation box can never receive the path and Enter.
+    """
     from pathlib import Path
     from .input_ctrl import mouse_click, press_hotkey, type_text
 
-    target_path = str(Path(path).expanduser())
-    if not target_path.strip():
+    if not path.strip():
         raise ValueError("path must not be empty")
+    target_path = str(Path(path).expanduser())
 
+    deadline = time.perf_counter() + max(0.1, min(timeout_ms, 20000) / 1000.0)
     dlg_hwnd: int | None = None
-    if hwnd is not None and get_window_class(hwnd) == "#32770":
-        dlg_hwnd = int(hwnd)
-    else:
-        dlg_res = wait_dialog(hwnd=hwnd, class_name="#32770", timeout_ms=timeout_ms, poll_ms=60)
-        if dlg_res["found"]:
-            dlg_hwnd = int(dlg_res["dialogs"][0]["hwnd"])
+    field: dict[str, Any] | None = None
+    while True:
+        check_abort()
+        if hwnd is not None and get_window_class(hwnd) == "#32770":
+            candidates = [int(hwnd)]
         else:
-            for win in list_windows(only_visible=True):
-                if win.get("class_name") == "#32770":
-                    dlg_hwnd = int(win["hwnd"])
-                    break
+            found = wait_dialog(hwnd=hwnd, class_name="#32770", timeout_ms=0)
+            candidates = [int(d["hwnd"]) for d in found["dialogs"]]
+        for candidate in candidates:
+            field = _find_filename_field(candidate)
+            if field is not None and "center" in field:
+                dlg_hwnd = candidate
+                break
+        if dlg_hwnd is not None or time.perf_counter() >= deadline:
+            break
+        interruptible_sleep(0.06)
 
-    if dlg_hwnd is None:
-        raise LookupError("No visible Open/Save file dialog (#32770) found")
-
-    focus_window(dlg_hwnd)
-    method = "type_paste"
-    with auto.UIAutomationInitializerInThread():
-        auto.SetGlobalSearchTimeout(1.0)
-        edits = find_ui_elements(hwnd=dlg_hwnd, control_type="EditControl", max_depth=6, max_results=10)
-        target_edit = next(
-            (e for e in edits if str(e.get("automation_id")) == "1148"),
-            next(
-                (
-                    e
-                    for e in edits
-                    if any(k in (e.get("name") or "").lower() for k in ("имя файла", "file name", "файл"))
-                ),
-                edits[-1] if edits else None,
-            ),
+    if dlg_hwnd is None or field is None:
+        raise LookupError(
+            "No Open/Save file dialog with a file-name field was found"
+            + (f" for hwnd={hwnd}" if hwnd is not None else "")
         )
-        if target_edit and "center" in target_edit:
-            c = target_edit["center"]
-            mouse_click(x=c["x"], y=c["y"], button="left", clicks=1)
-        press_hotkey(["ctrl", "a"])
-        type_text(target_path, press_enter=submit, paste=True)
+
+    check_window_allowed(dlg_hwnd)
+    ensure_focus(dlg_hwnd)
+    center = field["center"]
+    check_point_allowed(center["x"], center["y"])
+    mouse_click(x=center["x"], y=center["y"], button="left", clicks=1)
+    press_hotkey(["ctrl", "a"])
+    type_text(target_path, press_enter=submit, paste=True)
 
     return {
         "handled": True,
         "dialog_hwnd": dlg_hwnd,
         "path": target_path,
         "submitted": submit,
-        "method": method,
+        "method": "type_paste",
     }

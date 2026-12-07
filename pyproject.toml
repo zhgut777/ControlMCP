@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desktop-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Windows desktop screen reading and full input control MCP server"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.2.0",
+    "mcp>=2,<3",
     "mss>=9.0.0",
     "numpy>=2.0.0",
     "pillow>=10.0.0",
@@ -17,6 +17,7 @@ dependencies = [
     "winrt-runtime>=4.0.0",
     "winrt-Windows.Foundation.Collections>=4.0.0",
     "winrt-Windows.Globalization>=4.0.0",
+    "winrt-Windows.Graphics>=4.0.0",
     "winrt-Windows.Graphics.Capture>=4.0.0",
     "winrt-Windows.Graphics.DirectX>=4.0.0",
     "winrt-Windows.Graphics.DirectX.Direct3D11>=4.0.0",
@@ -29,6 +30,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.17",
 ]
 
 [project.scripts]
@@ -36,3 +38,14 @@ desktop-mcp = "desktop_mcp.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "E741"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

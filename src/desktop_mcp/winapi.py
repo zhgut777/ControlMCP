@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import os
 import threading
+import time
+from typing import Any
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 try:
     shcore = ctypes.WinDLL("shcore", use_last_error=True)
@@ -531,6 +535,53 @@ gdi32.CreateDIBSection.argtypes = (
 )
 gdi32.CreateDIBSection.restype = wintypes.HBITMAP
 
+gdi32.CreateCompatibleBitmap.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.GetDIBits.argtypes = (
+    wintypes.HDC,
+    wintypes.HBITMAP,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.UINT,
+)
+gdi32.GetDIBits.restype = ctypes.c_int
+
+user32.MonitorFromPoint.argtypes = (POINT, wintypes.DWORD)
+user32.MonitorFromPoint.restype = wintypes.HANDLE
+if shcore is not None:
+    shcore.GetDpiForMonitor.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.POINTER(wintypes.UINT),
+        ctypes.POINTER(wintypes.UINT),
+    )
+user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.GetWindowLongW.restype = wintypes.LONG
+user32.VkKeyScanExW.argtypes = (wintypes.WCHAR, wintypes.HKL)
+user32.VkKeyScanExW.restype = ctypes.c_short
+user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+user32.GetAsyncKeyState.restype = ctypes.c_short
+
+kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.GlobalSize.argtypes = (wintypes.HGLOBAL,)
+kernel32.GlobalSize.restype = ctypes.c_size_t
+kernel32.GlobalFree.argtypes = (wintypes.HGLOBAL,)
+kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+advapi32.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+advapi32.GetTokenInformation.argtypes = (
+    wintypes.HANDLE,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+)
+advapi32.GetTokenInformation.restype = wintypes.BOOL
+
 _dpi_lock = threading.Lock()
 _dpi_initialized = False
 
@@ -726,10 +777,18 @@ def get_process_name(pid: int) -> str:
         kernel32.CloseHandle(handle)
 
 
+def _open_clipboard(retries: int = 25, delay_s: float = 0.02) -> None:
+    """Open the clipboard, retrying while another process (clipboard manager, RDP) holds it."""
+    for _ in range(retries):
+        if user32.OpenClipboard(None):
+            return
+        time.sleep(delay_s)
+    raise ctypes.WinError(ctypes.get_last_error())
+
+
 def get_clipboard_text() -> str:
     """Read Unicode text from the Windows clipboard."""
-    if not user32.OpenClipboard(None):
-        raise ctypes.WinError(ctypes.get_last_error())
+    _open_clipboard()
     try:
         handle = user32.GetClipboardData(CF_UNICODETEXT)
         if not handle:
@@ -745,27 +804,65 @@ def get_clipboard_text() -> str:
         user32.CloseClipboard()
 
 
-def _write_clipboard_bytes(fmt: int, data: bytes) -> None:
-    """Allocate movable global memory and publish raw bytes to the Windows clipboard."""
+def _alloc_global(data: bytes) -> int:
     hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
     if not hmem:
         raise ctypes.WinError(ctypes.get_last_error())
     ptr = kernel32.GlobalLock(hmem)
     if not ptr:
+        kernel32.GlobalFree(hmem)
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         ctypes.memmove(ptr, data, len(data))
     finally:
         kernel32.GlobalUnlock(hmem)
+    return hmem
 
-    if not user32.OpenClipboard(None):
-        raise ctypes.WinError(ctypes.get_last_error())
+
+def _write_clipboard_formats(formats: dict[int, bytes]) -> None:
+    """Replace the clipboard content with the given raw formats."""
+    _open_clipboard()
     try:
         user32.EmptyClipboard()
-        if not user32.SetClipboardData(fmt, hmem):
-            raise ctypes.WinError(ctypes.get_last_error())
+        for fmt, data in formats.items():
+            hmem = _alloc_global(data)
+            if not user32.SetClipboardData(fmt, hmem):
+                error = ctypes.get_last_error()
+                kernel32.GlobalFree(hmem)
+                raise ctypes.WinError(error)
     finally:
         user32.CloseClipboard()
+
+
+def _write_clipboard_bytes(fmt: int, data: bytes) -> None:
+    _write_clipboard_formats({fmt: data})
+
+
+def snapshot_clipboard() -> dict[int, bytes]:
+    """Copy the text, file-list and bitmap formats so they can be restored after a paste."""
+    saved: dict[int, bytes] = {}
+    _open_clipboard()
+    try:
+        for fmt in (CF_UNICODETEXT, CF_HDROP, CF_DIB):
+            handle = user32.GetClipboardData(fmt)
+            if not handle:
+                continue
+            size = kernel32.GlobalSize(handle)
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                continue
+            try:
+                saved[fmt] = ctypes.string_at(ptr, size)
+            finally:
+                kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+    return saved
+
+
+def restore_clipboard(saved: dict[int, bytes]) -> None:
+    """Put back what `snapshot_clipboard` returned (empties the clipboard if it was empty)."""
+    _write_clipboard_formats(saved)
 
 
 def set_clipboard_text(text: str) -> None:
@@ -799,8 +896,7 @@ def set_clipboard_files(paths: list[str]) -> list[str]:
 
 def get_clipboard_files() -> list[str]:
     """Read file/folder paths (CF_HDROP) currently stored on the Windows clipboard."""
-    if not user32.OpenClipboard(None):
-        raise ctypes.WinError(ctypes.get_last_error())
+    _open_clipboard()
     try:
         hdrop = user32.GetClipboardData(CF_HDROP)
         if not hdrop:
@@ -929,8 +1025,6 @@ def list_processes(name_contains: str | None = None) -> list[dict[str, object]]:
 
 def terminate_process(pid: int | None = None, name: str | None = None) -> dict[str, object]:
     """Terminate a process by PID or executable name (blocking current server PID)."""
-    import os
-
     current_pid = os.getpid()
     pids: list[int] = []
     if pid is not None:
@@ -961,3 +1055,57 @@ def terminate_process(pid: int | None = None, name: str | None = None) -> dict[s
         finally:
             kernel32.CloseHandle(handle)
     return {"killed_pids": killed, "count": len(killed)}
+
+
+def _token_elevated(process_handle: int) -> bool | None:
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(process_handle, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+        return None
+    try:
+        value = wintypes.DWORD()
+        needed = wintypes.DWORD()
+        ok = advapi32.GetTokenInformation(
+            token, 20, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(needed)  # TokenElevation
+        )
+        return bool(value.value) if ok else None
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def is_process_elevated(pid: int) -> bool | None:
+    """True/False if the elevation of `pid` is readable, None when Windows denies the query."""
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        return _token_elevated(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def is_input_blocked_by_elevation(hwnd: int) -> bool:
+    """True when `hwnd` runs as administrator and this server does not (UIPI drops our input)."""
+    if is_process_elevated(os.getpid()):
+        return False
+    pid = get_window_pid(hwnd)
+    return pid > 0 and is_process_elevated(pid) is True
+
+
+def root_window_from_point(x: int, y: int) -> int:
+    """Top-level window under a screen point (0 if none)."""
+    child = user32.WindowFromPoint(POINT(int(x), int(y)))
+    return int(user32.GetAncestor(child, GA_ROOT) or 0)
+
+
+def is_window_cloaked(hwnd: int) -> bool:
+    if dwmapi is None:
+        return False
+    value = wintypes.DWORD(0)
+    hr = dwmapi.DwmGetWindowAttribute(
+        wintypes.HWND(hwnd), wintypes.DWORD(14), ctypes.byref(value), ctypes.sizeof(value)
+    )
+    return hr == 0 and value.value != 0
+
+
+def is_window_click_through(hwnd: int) -> bool:
+    return bool(user32.GetWindowLongW(wintypes.HWND(hwnd), -20) & WS_EX_TRANSPARENT)

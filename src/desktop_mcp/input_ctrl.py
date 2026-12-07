@@ -35,13 +35,16 @@ from .winapi import (
     get_clipboard_text,
     get_cursor_pos,
     get_virtual_screen_bounds,
+    restore_clipboard,
     set_clipboard_dib,
     set_clipboard_files,
     set_clipboard_text,
+    snapshot_clipboard,
     user32,
 )
 
 WHEEL_DELTA = 120
+PASTE_SETTLE_S = 0.3  # time given to the target app to read the clipboard before it is restored
 
 # Virtual key table
 VK_MAP: dict[str, int] = {
@@ -364,21 +367,52 @@ def resolve_vk(key: str) -> int:
     if compact in VK_MAP:
         return VK_MAP[compact]
     if len(key) == 1:
-        vk_scan = user32.VkKeyScanW(key)
-        vk = vk_scan & 0xFF
-        if vk != 0xFF:
-            return vk
+        scanned = _scan_char(key)
+        if scanned is not None:
+            return scanned[0]
     raise ValueError(f"Unknown key name: {key!r}")
+
+
+def _scan_char(char: str) -> tuple[int, list[int]] | None:
+    """Virtual key plus required modifiers for a character in the foreground window's layout."""
+    foreground = user32.GetForegroundWindow()
+    thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+    result = user32.VkKeyScanExW(char, user32.GetKeyboardLayout(thread))
+    vk = result & 0xFF
+    if vk == 0xFF:
+        result = user32.VkKeyScanW(char)
+        vk = result & 0xFF
+        if vk == 0xFF:
+            return None
+    state = (result >> 8) & 0xFF
+    modifiers = [code for bit, code in ((1, 0x10), (2, 0x11), (4, 0x12)) if state & bit]
+    return vk, modifiers
+
+
+def resolve_key(key: str) -> tuple[int, list[int]]:
+    """Like `resolve_vk`, but also reports modifiers a typed character needs ('?' needs Shift)."""
+    vk = resolve_vk(key)
+    normalized = key.lower().strip()
+    if normalized in VK_MAP or len(key) != 1:
+        return vk, []
+    scanned = _scan_char(key)
+    return scanned if scanned is not None else (vk, [])
 
 
 def press_hotkey(keys: Iterable[str]) -> list[str]:
     """Press a single key or simultaneous key combination (e.g. ['ctrl', 'shift', 's'])."""
+    check_abort()
     ensure_dpi_aware()
     key_list = [k for k in keys if str(k).strip()]
     if not key_list:
         raise ValueError("keys must not be empty")
 
-    vks = [resolve_vk(k) for k in key_list]
+    vks: list[int] = []
+    for key in key_list:
+        vk, modifiers = resolve_key(key)
+        for code in (*modifiers, vk):
+            if code not in vks:
+                vks.append(code)
     downs: list[INPUT] = []
     ups: list[INPUT] = []
 
@@ -404,12 +438,25 @@ def type_text(
     """Type arbitrary Unicode text (or fast clipboard paste when `paste=True`)."""
     ensure_dpi_aware()
     if paste:
+        check_abort()
+        try:
+            saved = snapshot_clipboard()
+        except OSError:
+            saved = None
         set_clipboard_text(text)
-        time.sleep(0.01)
-        press_hotkey(["ctrl", "v"])
-        if press_enter:
+        try:
             time.sleep(0.01)
-            press_hotkey(["enter"])
+            press_hotkey(["ctrl", "v"])
+            if press_enter:
+                time.sleep(0.01)
+                press_hotkey(["enter"])
+        finally:
+            if saved is not None:
+                time.sleep(PASTE_SETTLE_S)
+                try:
+                    restore_clipboard(saved)
+                except OSError:
+                    pass
         return {"typed_chars": len(text), "pressed_enter": press_enter, "pasted": True}
     utf16_bytes = text.encode("utf-16-le")
     code_units = [
@@ -433,6 +480,7 @@ def type_text(
                 events.append(_key_event(vk=0, scan=unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
         # Send in chunks to avoid SendInput buffer limits on long strings
         for idx in range(0, len(events), 200):
+            check_abort()
             _send_inputs(events[idx : idx + 200])
     else:
         delay = interval_ms / 1000.0

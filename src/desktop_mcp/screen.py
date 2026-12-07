@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 import io
 from pathlib import Path
@@ -16,6 +17,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
 from .overlay import check_abort, interruptible_sleep
+from .safety import logger, process_rules_active, is_process_allowed
 from .winapi import (
     ensure_dpi_aware,
     get_cursor_pos,
@@ -37,8 +39,8 @@ BROWSER_PROCESSES = {
     "yandex.exe",
     "browser.exe",
 }
-from ctypes import wintypes
-import ctypes
+
+_SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "ControlMCPOverlayWindow"}
 
 _thread_local = threading.local()
 
@@ -80,10 +82,6 @@ class CaptureResult:
             "output_height": self.output_height,
             "scale_x": round(self.scale_x, 6),
             "scale_y": round(self.scale_y, 6),
-            "coord_formula": (
-                "screen_x = origin_x + round(image_x * scale_x); "
-                "screen_y = origin_y + round(image_y * scale_y)"
-            ),
         }
         if self.saved_path:
             meta["saved_path"] = self.saved_path
@@ -205,7 +203,37 @@ def _grab_pil_image(
 
     raw = sct.grab(grab_box)
     img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    return img, int(grab_box["left"]), int(grab_box["top"])
+    left, top = int(grab_box["left"]), int(grab_box["top"])
+    if process_rules_active():
+        _mask_disallowed_windows(img, left, top)
+    return img, left, top
+
+
+def _mask_disallowed_windows(img: Image.Image, origin_x: int, origin_y: int) -> None:
+    """Black out the visible parts of windows that the process lists forbid."""
+    from .uia import list_windows
+    from .winapi import is_window_click_through, is_window_cloaked
+
+    mask = Image.new("L", img.size, 0)
+    draw = ImageDraw.Draw(mask)
+    # EnumWindows lists top-most first, so paint from the bottom up to respect occlusion.
+    for win in reversed(list_windows(only_visible=True, include_untitled=True)):
+        if win["is_minimized"] or is_window_cloaked(win["hwnd"]):
+            continue
+        allowed = win["class_name"] in _SHELL_CLASSES or is_process_allowed(win["process"])
+        if allowed and is_window_click_through(win["hwnd"]):
+            continue
+        rect = win["rect"]
+        box = (
+            rect["left"] - origin_x,
+            rect["top"] - origin_y,
+            rect["right"] - origin_x - 1,
+            rect["bottom"] - origin_y - 1,
+        )
+        if box[2] >= box[0] and box[3] >= box[1]:
+            draw.rectangle(box, fill=0 if allowed else 255)
+    if mask.getbbox() is not None:
+        img.paste((0, 0, 0), (0, 0), mask)
 
 
 def _frame_changed_ratio(img_a: Image.Image, img_b: Image.Image, pixel_delta: int = 12) -> float:
@@ -335,6 +363,8 @@ def _encode_capture_image(
     resolved_path: str | None = None
     if save_path:
         target = Path(save_path).expanduser().resolve()
+        if target.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+            raise ValueError("save_path must end with .png, .jpg, .jpeg or .webp")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         resolved_path = str(target)
@@ -511,8 +541,15 @@ def _get_wgc_loop() -> asyncio.AbstractEventLoop:
         return loop
 
 
+async def _copy_surface(surface: Any) -> Any:
+    # A WinRT async operation is awaitable but not a coroutine, so it needs this wrapper.
+    import winrt.windows.graphics.imaging as wgi
+
+    return await wgi.SoftwareBitmap.create_copy_from_surface_async(surface)
+
+
 def _run_async_coro(coro: Any) -> Any:
-    return asyncio.run_coroutine_threadsafe(coro, _get_wgc_loop()).result()
+    return asyncio.run_coroutine_threadsafe(coro, _get_wgc_loop()).result(timeout=3.0)
 
 
 _wgc_lock = threading.Lock()
@@ -562,7 +599,6 @@ def _grab_window_wgc(hwnd: int, timeout_s: float = 0.45) -> tuple[Image.Image, i
     try:
         import winrt.windows.graphics.capture as wgc
         import winrt.windows.graphics.directx as wgdx
-        import winrt.windows.graphics.imaging as wgi
         import winrt.windows.storage.streams as wss
 
         item = wgc.GraphicsCaptureItem.try_create_from_window_id((int(hwnd),))
@@ -594,7 +630,7 @@ def _grab_window_wgc(hwnd: int, timeout_s: float = 0.45) -> tuple[Image.Image, i
             if frame is None:
                 return None
             with frame:
-                sb = _run_async_coro(wgi.SoftwareBitmap.create_copy_from_surface_async(frame.surface))
+                sb = _run_async_coro(_copy_surface(frame.surface))
                 w_px, h_px = int(sb.pixel_width), int(sb.pixel_height)
                 buf = wss.Buffer(w_px * h_px * 4)
                 sb.copy_to_buffer(buf)
@@ -611,7 +647,8 @@ def _grab_window_wgc(hwnd: int, timeout_s: float = 0.45) -> tuple[Image.Image, i
                 pool.close()
             except Exception:
                 pass
-    except Exception:
+    except Exception as exc:
+        logger.warning("WGC capture of hwnd=%s failed: %s: %s", hwnd, type(exc).__name__, exc)
         return None
 
 
@@ -706,7 +743,11 @@ def grab_window_or_screen(
     ensure_dpi_aware()
     if hwnd is not None and capture_occluded:
         for method_name, grabber in (("wgc", _grab_window_wgc), ("printwindow", _grab_window_printwindow)):
-            cap_res = grabber(hwnd)
+            try:
+                cap_res = grabber(hwnd)
+            except Exception as exc:
+                logger.warning("%s capture of hwnd=%s failed: %s: %s", method_name, hwnd, type(exc).__name__, exc)
+                continue
             if cap_res is None:
                 continue
             cap_img, cap_ox, cap_oy = cap_res
@@ -766,6 +807,58 @@ def _score_patch(hay_patch: np.ndarray, tpl_arr: np.ndarray) -> float:
     return max(0.0, min(1.0, 0.5 * max(0.0, zncc) + 0.5 * mad_score))
 
 
+def _fast_len(n: int) -> int:
+    """Smallest 5-smooth number >= n (FFT sizes that numpy handles quickly)."""
+    while True:
+        rest = n
+        for prime in (2, 3, 5):
+            while rest % prime == 0:
+                rest //= prime
+        if rest == 1:
+            return n
+        n += 1
+
+
+def _window_sums(arr: np.ndarray, th: int, tw: int) -> np.ndarray:
+    """Sum of every th x tw window, via an integral image."""
+    integral = np.zeros((arr.shape[0] + 1, arr.shape[1] + 1), dtype=np.float64)
+    np.cumsum(arr, axis=0, out=integral[1:, 1:])
+    np.cumsum(integral[1:, 1:], axis=1, out=integral[1:, 1:])
+    out = integral[th:, tw:] - integral[:-th, tw:]
+    out -= integral[th:, :-tw]
+    out += integral[:-th, :-tw]
+    return out
+
+
+def _similarity_map(hay: np.ndarray, tpl: np.ndarray) -> np.ndarray:
+    """Per-position ranking score (zero-mean normalized cross-correlation) for a grayscale pair."""
+    th, tw = tpl.shape
+    height, width = hay.shape
+    n = th * tw
+    tpl_mean = float(tpl.mean())
+    tpl_zero = tpl - tpl_mean
+    tpl_norm = float(np.sqrt(np.sum(tpl_zero * tpl_zero)))
+
+    shifted = hay - float(hay.mean())
+    sums = _window_sums(shifted.astype(np.float64), th, tw)
+    var_sum = _window_sums(np.square(shifted, dtype=np.float64), th, tw) - sums * sums / n
+    np.maximum(var_sum, 0.0, out=var_sum)
+
+    if tpl_norm / np.sqrt(n) < 2.0:  # flat template: correlation is meaningless, compare levels
+        mean = sums / n + float(hay.mean())
+        return (1.0 - (np.abs(mean - tpl_mean) + np.sqrt(var_sum / n)) / 255.0).astype(np.float32)
+
+    shape = (_fast_len(height + th - 1), _fast_len(width + tw - 1))
+    spectrum = np.fft.rfft2(shifted, shape)
+    spectrum *= np.fft.rfft2(tpl_zero[::-1, ::-1], shape)
+    corr = np.fft.irfft2(spectrum, shape)[th - 1 : height, tw - 1 : width]
+    denom = np.sqrt(var_sum, out=var_sum)
+    denom *= tpl_norm
+    score = np.zeros(corr.shape, dtype=np.float32)
+    np.divide(corr, denom, out=score, where=denom > tpl_norm, casting="unsafe")
+    return score
+
+
 def find_image_in_pil(
     haystack_img: Image.Image,
     template_img: Image.Image,
@@ -775,85 +868,57 @@ def find_image_in_pil(
     max_results: int = 5,
     grayscale: bool = True,
 ) -> dict[str, Any]:
-    """Locate occurrences of `template_img` inside `haystack_img` via coarse-to-fine NumPy matching."""
+    """Locate occurrences of `template_img` inside `haystack_img`."""
     t0 = time.perf_counter()
-    mode = "L" if grayscale else "RGB"
-    h_img = haystack_img.convert(mode)
-    t_img = template_img.convert(mode)
-    tw, th = t_img.size
-    hw, hh = h_img.size
+    tw, th = template_img.size
+    hw, hh = haystack_img.size
     if tw <= 0 or th <= 0:
         raise ValueError("Template image dimensions must be positive")
     if tw > hw or th > hh:
         raise ValueError(f"Template ({tw}x{th}) is larger than target capture ({hw}x{hh})")
 
-    h_arr = np.asarray(h_img, dtype=np.float32)
-    t_arr = np.asarray(t_img, dtype=np.float32)
+    hay_gray = np.asarray(haystack_img.convert("L"), dtype=np.float32)
+    tpl_gray = np.asarray(template_img.convert("L"), dtype=np.float32)
+    score_map = _similarity_map(hay_gray, tpl_gray)
 
-    # Coarse pass (2x downsample when large enough) to quickly shortlist candidate coordinates
-    scale = 2 if (tw >= 14 and th >= 14 and hw >= 64 and hh >= 64) else 1
-    if scale == 2:
-        h_small = np.asarray(h_img.resize((hw // 2, hh // 2), Image.Resampling.BILINEAR), dtype=np.float32)
-        t_small = np.asarray(t_img.resize((max(4, tw // 2), max(4, th // 2)), Image.Resampling.BILINEAR), dtype=np.float32)
-    else:
-        h_small, t_small = h_arr, t_arr
+    # _score_patch averages correlation with absolute accuracy (<= 1), which bounds the correlation.
+    flat = score_map.ravel()
+    candidates = np.flatnonzero(flat >= max(0.0, 2.0 * threshold - 1.0) - 0.02)
+    if candidates.size > 4000:
+        candidates = candidates[np.argpartition(flat[candidates], -4000)[-4000:]]
+    candidates = candidates[np.argsort(-flat[candidates], kind="stable")]
 
-    sh_h, sh_w = t_small.shape[0], t_small.shape[1]
-    windows = np.lib.stride_tricks.sliding_window_view(h_small, t_small.shape)
-    # Collapse template axes to compute fast MAD map over coarse image
-    diff_axes = tuple(range(2, windows.ndim))
-    coarse_mad = np.mean(np.abs(windows - t_small), axis=diff_axes)
+    mode = "L" if grayscale else "RGB"
+    hay_arr = hay_gray if grayscale else np.asarray(haystack_img.convert(mode), dtype=np.float32)
+    tpl_arr = tpl_gray if grayscale else np.asarray(template_img.convert(mode), dtype=np.float32)
 
-    # Select top coarse candidates below generous coarse bound
-    flat_order = np.argsort(coarse_mad.ravel())
-    cand_limit = min(len(flat_order), max(40, max_results * 15))
-    coarse_w = coarse_mad.shape[1]
-
-    raw_hits: list[tuple[float, int, int]] = []
-    seen_buckets: set[tuple[int, int]] = set()
-    rad = 2 if scale == 2 else 0
-    for flat_idx in flat_order[:cand_limit]:
-        cy_s, cx_s = divmod(int(flat_idx), coarse_w)
-        if scale == 2 and float(coarse_mad[cy_s, cx_s]) > (1.0 - max(0.4, threshold - 0.25)) * 255.0:
+    hits: list[tuple[float, int, int]] = []
+    tried: list[tuple[int, int]] = []
+    limit = max(40, max_results * 10)
+    for index in candidates:
+        py, px = divmod(int(index), score_map.shape[1])
+        if any(abs(px - x) < max(2, tw // 2) and abs(py - y) < max(2, th // 2) for x, y in tried):
+            continue
+        tried.append((px, py))
+        score = _score_patch(hay_arr[py : py + th, px : px + tw], tpl_arr)
+        if score >= threshold:
+            hits.append((score, px, py))
+        if len(tried) >= limit:
             break
-        bx, by = cx_s * scale, cy_s * scale
-        bucket = (bx // max(4, tw // 3), by // max(4, th // 3))
-        if bucket in seen_buckets:
-            continue
-        seen_buckets.add(bucket)
 
-        best_s = -1.0
-        best_xy = (bx, by)
-        for dy in range(-rad, rad + 1):
-            for dx in range(-rad, rad + 1):
-                px = bx + dx
-                py = by + dy
-                if 0 <= px <= hw - tw and 0 <= py <= hh - th:
-                    patch = h_arr[py : py + th, px : px + tw]
-                    sc = _score_patch(patch, t_arr)
-                    if sc > best_s:
-                        best_s = sc
-                        best_xy = (px, py)
-        if best_s >= threshold:
-            raw_hits.append((best_s, best_xy[0], best_xy[1]))
-
-    raw_hits.sort(key=lambda item: item[0], reverse=True)
+    hits.sort(key=lambda item: item[0], reverse=True)
     matches: list[dict[str, Any]] = []
-    for sc, px, py in raw_hits:
-        if any(abs((origin_x + px + tw // 2) - m["x"]) < max(4, tw // 2) and abs((origin_y + py + th // 2) - m["y"]) < max(4, th // 2) for m in matches):
-            continue
+    for score, px, py in hits[:max_results]:
         left = origin_x + px
         top = origin_y + py
         matches.append(
             {
-                "score": round(sc, 4),
+                "score": round(score, 4),
                 "x": left + tw // 2,
                 "y": top + th // 2,
                 "rect": {"left": left, "top": top, "right": left + tw, "bottom": top + th},
             }
         )
-        if len(matches) >= max_results:
-            break
 
     return {
         "found": bool(matches),
@@ -1061,17 +1126,15 @@ def wait_content_ready(
         if cur_std >= min_std and stable_since is not None and now - stable_since >= stable_s:
             matched_text: str | None = None
             if any_text:
-                from .ocr import ocr_screen
+                from .ocr import first_visible_text
 
-                res_ocr = ocr_screen(
+                matched_text = first_visible_text(
+                    any_text,
                     monitor_id=monitor_id,
                     region=region,
                     hwnd=hwnd,
-                    compact=False,
                     capture_occluded=capture_occluded,
                 )
-                hay_low = (res_ocr.get("text") or "").lower()
-                matched_text = next((t for t in any_text if t.lower() in hay_low), None)
                 if matched_text is None:
                     stable_since = None
                 else:

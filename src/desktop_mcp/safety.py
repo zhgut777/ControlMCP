@@ -1,8 +1,13 @@
-"""Audit logging and optional environment-configured guardrails."""
+"""Audit logging and environment/runtime guardrails.
+
+Environment variables define the floor: the agent may tighten the policy at runtime,
+but can never switch off something the user enabled in `mcp_config.json`.
+"""
 
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 from datetime import datetime, timezone
 import json
 import logging
@@ -21,21 +26,20 @@ _CHAT_HWND_CACHE: tuple[Any, int | None, float] | None = None  # (finder_fn, hwn
 _CHAT_CACHE_TTL_S = 4.0
 
 _SAFETY_STATE: dict[str, Any] = {
-    "protect_chat": None,  # None => read DESKTOP_MCP_PROTECT_CHAT env
+    "protect_chat": False,
     "protected_hwnds": set(),
     "protected_regions": [],  # list of (left, top, right, bottom)
-    "confirm_dangerous": None,  # None => read DESKTOP_MCP_CONFIRM_DANGEROUS env
+    "confirm_dangerous": False,
 }
 
-DANGEROUS_HOTKEYS: set[frozenset[str]] = {
-    frozenset({"alt", "f4"}),
-    frozenset({"ctrl", "alt", "delete"}),
-    frozenset({"ctrl", "alt", "del"}),
-    frozenset({"shift", "delete"}),
-    frozenset({"shift", "del"}),
-    frozenset({"win", "l"}),
-    frozenset({"lwin", "l"}),
-}
+# Left/right variants collapse to the generic virtual key before comparison.
+_VK_CANON = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11, 0xA4: 0x12, 0xA5: 0x12, 0x5C: 0x5B}
+DANGEROUS_HOTKEYS: tuple[frozenset[int], ...] = (
+    frozenset({0x12, 0x73}),  # Alt+F4
+    frozenset({0x11, 0x12, 0x2E}),  # Ctrl+Alt+Delete
+    frozenset({0x10, 0x2E}),  # Shift+Delete
+    frozenset({0x5B, 0x4C}),  # Win+L
+)
 
 
 def get_log_file_path() -> Path | None:
@@ -108,28 +112,7 @@ def log_tool_error(tool_name: str, exc: BaseException, details: dict[str, Any] |
         "error": str(exc),
         **(details or {}),
     }
-    logger.error("ERROR %s", json.dumps(payload, ensure_ascii=False))
-
-
-def is_dry_run() -> bool:
-    """Return True if DESKTOP_MCP_DRY_RUN=1/true/yes."""
-    return os.environ.get("DESKTOP_MCP_DRY_RUN", "").strip().lower() in {"1", "true", "yes"}
-
-
-def check_process_allowed(process_name: str) -> None:
-    """Enforce optional DESKTOP_MCP_BLOCKED_PROCESSES / DESKTOP_MCP_ALLOWED_PROCESSES if configured."""
-    proc = process_name.lower().strip()
-    blocked_raw = os.environ.get("DESKTOP_MCP_BLOCKED_PROCESSES", "").strip()
-    if blocked_raw and proc:
-        blocked = {p.strip().lower() for p in blocked_raw.split(",") if p.strip()}
-        if proc in blocked:
-            raise PermissionError(f"Process '{process_name}' is blocked by DESKTOP_MCP_BLOCKED_PROCESSES")
-
-    allowed_raw = os.environ.get("DESKTOP_MCP_ALLOWED_PROCESSES", "").strip()
-    if allowed_raw and proc:
-        allowed = {p.strip().lower() for p in allowed_raw.split(",") if p.strip()}
-        if proc not in allowed:
-            raise PermissionError(f"Process '{process_name}' is not in DESKTOP_MCP_ALLOWED_PROCESSES")
+    logger.error("ERROR %s", json.dumps(payload, ensure_ascii=False, default=str))
 
 
 def audit_action(tool_name: str, details: dict[str, Any]) -> None:
@@ -140,11 +123,72 @@ def audit_action(tool_name: str, details: dict[str, Any]) -> None:
         "dry_run": is_dry_run(),
         **details,
     }
-    logger.info("ACTION %s", json.dumps(payload, ensure_ascii=False))
+    logger.info("ACTION %s", json.dumps(payload, ensure_ascii=False, default=str))
 
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+def is_dry_run() -> bool:
+    """Return True if DESKTOP_MCP_DRY_RUN=1/true/yes."""
+    return _env_flag("DESKTOP_MCP_DRY_RUN")
+
+
+# --- process allow / block lists ---------------------------------------------------------
+
+
+def _normalize_process(name: str) -> str:
+    base = str(name).strip().strip('"').replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    if base and not base.endswith(".exe"):
+        base += ".exe"
+    return base
+
+
+def _process_set(env_name: str) -> set[str]:
+    raw = os.environ.get(env_name, "")
+    return {_normalize_process(p) for p in raw.split(",") if p.strip()}
+
+
+def process_rules_active() -> bool:
+    return bool(_process_set("DESKTOP_MCP_BLOCKED_PROCESSES") or _process_set("DESKTOP_MCP_ALLOWED_PROCESSES"))
+
+
+def is_process_allowed(process_name: str) -> bool:
+    proc = _normalize_process(process_name)
+    if proc and proc in _process_set("DESKTOP_MCP_BLOCKED_PROCESSES"):
+        return False
+    allowed = _process_set("DESKTOP_MCP_ALLOWED_PROCESSES")
+    return not allowed or proc in allowed
+
+
+def check_process_allowed(process_name: str) -> None:
+    """Enforce DESKTOP_MCP_BLOCKED_PROCESSES / DESKTOP_MCP_ALLOWED_PROCESSES.
+
+    With an allow list configured an unknown (empty) process name is rejected.
+    """
+    proc = _normalize_process(process_name)
+    if proc and proc in _process_set("DESKTOP_MCP_BLOCKED_PROCESSES"):
+        raise PermissionError(f"Process '{process_name}' is blocked by DESKTOP_MCP_BLOCKED_PROCESSES")
+    allowed = _process_set("DESKTOP_MCP_ALLOWED_PROCESSES")
+    if allowed and proc not in allowed:
+        raise PermissionError(
+            f"Process '{process_name or '<unknown>'}' is not in DESKTOP_MCP_ALLOWED_PROCESSES"
+        )
+
+
+def check_window_process(hwnd: int | None) -> None:
+    """Apply process rules to a window (defaults to the foreground window)."""
+    if not process_rules_active():
+        return
+    from .winapi import get_process_name, get_window_pid, user32
+
+    target = hwnd if hwnd is not None else int(user32.GetForegroundWindow() or 0)
+    if target:
+        check_process_allowed(get_process_name(get_window_pid(target)))
+
+
+# --- protected regions / windows ---------------------------------------------------------
 
 
 def _parse_env_regions() -> list[tuple[int, int, int, int]]:
@@ -155,8 +199,8 @@ def _parse_env_regions() -> list[tuple[int, int, int, int]]:
     for chunk in raw.split(";"):
         parts = [p.strip() for p in chunk.split(",") if p.strip()]
         if len(parts) == 4:
-            l, t, r, b = (int(p) for p in parts)
-            regions.append((l, t, r, b))
+            left, top, right, bottom = (int(p) for p in parts)
+            regions.append((left, top, right, bottom))
     return regions
 
 
@@ -167,12 +211,19 @@ def configure_safety_policy(
     confirm_dangerous: bool | None = None,
     clear: bool = False,
 ) -> dict[str, Any]:
-    """Configure runtime protected windows/regions and dangerous hotkey guardrails."""
+    """Update the runtime part of the policy. Settings from the environment cannot be weakened."""
+    for value, env_name in (
+        (protect_chat, "DESKTOP_MCP_PROTECT_CHAT"),
+        (confirm_dangerous, "DESKTOP_MCP_CONFIRM_DANGEROUS"),
+    ):
+        if value is False and _env_flag(env_name):
+            raise PermissionError(f"{env_name} is set by the user and cannot be disabled at runtime")
+
     if clear:
-        _SAFETY_STATE["protect_chat"] = None
+        _SAFETY_STATE["protect_chat"] = False
         _SAFETY_STATE["protected_hwnds"] = set()
         _SAFETY_STATE["protected_regions"] = []
-        _SAFETY_STATE["confirm_dangerous"] = None
+        _SAFETY_STATE["confirm_dangerous"] = False
 
     if protect_chat is not None:
         _SAFETY_STATE["protect_chat"] = bool(protect_chat)
@@ -181,11 +232,11 @@ def configure_safety_policy(
     if protected_regions is not None:
         parsed: list[tuple[int, int, int, int]] = []
         for reg in protected_regions:
-            l = int(reg["left"])
-            t = int(reg["top"])
-            r = int(reg["right"]) if "right" in reg else l + int(reg["width"])
-            b = int(reg["bottom"]) if "bottom" in reg else t + int(reg["height"])
-            parsed.append((l, t, r, b))
+            left = int(reg["left"])
+            top = int(reg["top"])
+            right = int(reg["right"]) if "right" in reg else left + int(reg["width"])
+            bottom = int(reg["bottom"]) if "bottom" in reg else top + int(reg["height"])
+            parsed.append((left, top, right, bottom))
         _SAFETY_STATE["protected_regions"] = parsed
     if confirm_dangerous is not None:
         _SAFETY_STATE["confirm_dangerous"] = bool(confirm_dangerous)
@@ -194,18 +245,17 @@ def configure_safety_policy(
 
 
 def get_safety_policy() -> dict[str, Any]:
-    """Return current active safety policy (merging runtime config and environment)."""
-    pc = _SAFETY_STATE["protect_chat"]
-    cd = _SAFETY_STATE["confirm_dangerous"]
-    regions = list(_SAFETY_STATE["protected_regions"]) or _parse_env_regions()
+    """Return the effective policy: environment settings plus runtime additions."""
+    regions = _parse_env_regions() + list(_SAFETY_STATE["protected_regions"])
     return {
         "dry_run": is_dry_run(),
-        "protect_chat": _env_flag("DESKTOP_MCP_PROTECT_CHAT") if pc is None else pc,
+        "protect_chat": _env_flag("DESKTOP_MCP_PROTECT_CHAT") or _SAFETY_STATE["protect_chat"],
         "protected_hwnds": sorted(_SAFETY_STATE["protected_hwnds"]),
         "protected_regions": [
-            {"left": l, "top": t, "right": r, "bottom": b} for l, t, r, b in regions
+            {"left": a, "top": b, "right": c, "bottom": d} for a, b, c, d in regions
         ],
-        "confirm_dangerous": _env_flag("DESKTOP_MCP_CONFIRM_DANGEROUS") if cd is None else cd,
+        "confirm_dangerous": _env_flag("DESKTOP_MCP_CONFIRM_DANGEROUS")
+        or _SAFETY_STATE["confirm_dangerous"],
     }
 
 
@@ -220,7 +270,6 @@ def _get_cached_chat_hwnd() -> int | None:
     global _CHAT_HWND_CACHE
     from .uia import find_antigravity_window
     from .winapi import user32
-    from ctypes import wintypes
 
     now = time.monotonic()
     if _CHAT_HWND_CACHE is not None:
@@ -237,45 +286,106 @@ def _get_cached_chat_hwnd() -> int | None:
     return hwnd
 
 
+def _protected_windows(policy: dict[str, Any]) -> set[int]:
+    hwnds = set(policy["protected_hwnds"])
+    if policy["protect_chat"]:
+        chat_hwnd = _get_cached_chat_hwnd()
+        if chat_hwnd is not None:
+            hwnds.add(chat_hwnd)
+    return hwnds
+
+
 def check_point_allowed(x: int | None, y: int | None) -> None:
-    """Reject mouse clicks/drags targeting protected screen regions or protected chat windows."""
+    """Reject pointer input aimed at protected regions, protected windows or disallowed processes."""
     if x is None or y is None:
         return
     policy = get_safety_policy()
     for reg in policy["protected_regions"]:
         if reg["left"] <= x < reg["right"] and reg["top"] <= y < reg["bottom"]:
-            raise PermissionError(
-                f"Point ({x}, {y}) falls inside protected region {reg}"
-            )
+            raise PermissionError(f"Point ({x}, {y}) falls inside protected region {reg}")
 
-    protected_hwnds = set(policy["protected_hwnds"])
-    if policy["protect_chat"]:
-        chat_hwnd = _get_cached_chat_hwnd()
-        if chat_hwnd is not None:
-            protected_hwnds.add(chat_hwnd)
+    protected = _protected_windows(policy)
+    rules = process_rules_active()
+    if not protected and not rules:
+        return
 
-    if protected_hwnds:
-        from .winapi import GA_ROOT, POINT, get_window_rect, user32
+    from . import winapi
 
-        root = int(user32.GetAncestor(user32.WindowFromPoint(POINT(int(x), int(y))), GA_ROOT) or 0)
-        if root in protected_hwnds:
-            raise PermissionError(f"Point ({x}, {y}) hits protected window hwnd={root}")
-        for hwnd in protected_hwnds:
+    root = winapi.root_window_from_point(x, y)
+    if root in protected:
+        raise PermissionError(f"Point ({x}, {y}) hits protected window hwnd={root}")
+    if root == 0:
+        for hwnd in protected:
             try:
-                l, t, r, b = get_window_rect(hwnd)
+                left, top, right, bottom = winapi.get_window_rect(hwnd)
             except OSError:
                 continue
-            if l <= x < r and t <= y < b and root == 0:
+            if left <= x < right and top <= y < bottom:
                 raise PermissionError(f"Point ({x}, {y}) overlaps protected window hwnd={hwnd}")
+    elif rules:
+        check_window_process(root)
+
+
+def check_window_allowed(hwnd: int | None) -> None:
+    """Reject actions on a protected or disallowed window (defaults to the foreground window)."""
+    from .winapi import user32
+
+    target = hwnd if hwnd is not None else int(user32.GetForegroundWindow() or 0)
+    if not target:
+        return
+    if target in _protected_windows(get_safety_policy()):
+        raise PermissionError(
+            f"Window hwnd={target} is protected (chat or protected_hwnds); focus the target window first"
+        )
+    check_window_process(target)
+
+
+# --- dangerous hotkeys -------------------------------------------------------------------
+
+
+def is_dangerous_hotkey(keys: list[str]) -> bool:
+    from .input_ctrl import resolve_vk
+
+    pressed: set[int] = set()
+    for key in keys:
+        if not str(key).strip():
+            continue
+        try:
+            vk = resolve_vk(str(key))
+        except ValueError:
+            continue
+        pressed.add(_VK_CANON.get(vk, vk))
+    return any(combo <= pressed for combo in DANGEROUS_HOTKEYS)
+
+
+def ask_user_confirmation(message: str, timeout_ms: int = 30000) -> bool:
+    """Show a system-modal Yes/No box. No answer within the timeout counts as No."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    flags = 0x4 | 0x30 | 0x100 | 0x1000 | 0x10000 | 0x40000  # YESNO, WARNING, default No, modal, topmost
+    box = user32.MessageBoxTimeoutW
+    box.argtypes = (
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        wintypes.WORD,
+        wintypes.DWORD,
+    )
+    return box(None, message, "ControlMCP: подтверждение", flags, 0, timeout_ms) == 6  # IDYES
 
 
 def check_hotkey_allowed(keys: list[str], confirm_dangerous: bool = False) -> None:
-    """Block dangerous shortcuts (Alt+F4, Shift+Delete, Win+L) when confirm_dangerous policy is on."""
-    policy = get_safety_policy()
-    if not policy["confirm_dangerous"] or confirm_dangerous:
+    """Gate dangerous shortcuts.
+
+    A runtime policy is satisfied by `confirm_dangerous=True`. When the user enabled the
+    policy through DESKTOP_MCP_CONFIRM_DANGEROUS, the user also has to click "Yes".
+    """
+    if not get_safety_policy()["confirm_dangerous"] or not is_dangerous_hotkey(keys):
         return
-    norm = frozenset(k.lower().strip() for k in keys if str(k).strip())
-    if norm in DANGEROUS_HOTKEYS:
+    if not confirm_dangerous:
         raise PermissionError(
             f"Hotkey {keys!r} requires confirm_dangerous=True while confirm_dangerous policy is active"
         )
+    if _env_flag("DESKTOP_MCP_CONFIRM_DANGEROUS") and not is_dry_run():
+        if not ask_user_confirmation(f"Агент хочет нажать {' + '.join(keys)}. Разрешить?"):
+            raise PermissionError(f"The user declined hotkey {keys!r}")

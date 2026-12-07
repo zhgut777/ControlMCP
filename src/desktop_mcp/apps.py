@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
+import time
 from typing import Any
 import winreg
 
+from .safety import check_process_allowed, process_rules_active
 from .uia import list_windows
+
+_START_MENU_TTL_S = 60.0
+_start_menu_cache: tuple[float, list[dict[str, str]]] | None = None
 
 
 def _iter_app_paths() -> dict[str, dict[str, str]]:
@@ -45,7 +51,10 @@ def _iter_app_paths() -> dict[str, dict[str, str]]:
 
 
 def _iter_start_menu_shortcuts() -> list[dict[str, str]]:
-    """Scan Start Menu folders for top-level application shortcuts (.lnk)."""
+    """Scan Start Menu folders for application shortcuts (.lnk), cached for a minute."""
+    global _start_menu_cache
+    if _start_menu_cache is not None and time.monotonic() - _start_menu_cache[0] < _START_MENU_TTL_S:
+        return _start_menu_cache[1]
     entries: list[dict[str, str]] = []
     roots = [
         Path(os.environ.get("ProgramData", r"C:\ProgramData"))
@@ -79,6 +88,7 @@ def _iter_start_menu_shortcuts() -> list[dict[str, str]]:
                     "source": "start_menu",
                 }
             )
+    _start_menu_cache = (time.monotonic(), entries)
     return entries
 
 
@@ -151,32 +161,55 @@ def list_apps(query: str | None = None, running_only: bool = False) -> list[dict
     return results
 
 
-def launch_app(app: str, args: str | None = None) -> dict[str, Any]:
-    """Launch an application by exact path, executable name, or fuzzy installed-app name."""
+def resolve_app(app: str) -> str | None:
+    """Find the executable or shortcut for a path, executable name or installed-app name."""
     raw = app.strip().strip('"')
     if not raw:
         raise ValueError("app must not be empty")
+    if Path(raw).exists():
+        return str(Path(raw))
+    in_path = shutil.which(raw) or (shutil.which(f"{raw}.exe") if not raw.lower().endswith(".exe") else None)
+    if in_path:
+        return in_path
+    candidates = list_apps(query=raw, running_only=False)
+    low = raw.lower()
+    exact = [
+        c
+        for c in candidates
+        if c.get("path") and (c["id"].lower() in {low, f"{low}.exe"} or c["name"].lower() == low)
+    ]
+    chosen = exact[0] if exact else next((c for c in candidates if c.get("path")), None)
+    return chosen["path"] if chosen is not None else None
 
-    target_path: str | None = None
-    explicit = Path(raw)
-    if explicit.exists():
-        target_path = str(explicit)
-    else:
-        in_path = shutil.which(raw) or (shutil.which(f"{raw}.exe") if not raw.lower().endswith(".exe") else None)
-        if in_path:
-            target_path = in_path
-        else:
-            candidates = list_apps(query=raw, running_only=False)
-            low = raw.lower()
-            exact = [
-                c
-                for c in candidates
-                if c.get("path") and (c["id"].lower() in {low, f"{low}.exe"} or c["name"].lower() == low)
-            ]
-            chosen = exact[0] if exact else next((c for c in candidates if c.get("path")), None)
-            if chosen is not None:
-                target_path = chosen["path"]
 
+def _shortcut_target(lnk_path: str) -> str:
+    import pythoncom
+    from win32com.client import Dispatch
+
+    pythoncom.CoInitialize()
+    try:
+        return str(Dispatch("WScript.Shell").CreateShortcut(lnk_path).TargetPath or "")
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def check_launch_allowed(app: str) -> None:
+    """Apply process allow/block lists to what would actually be started."""
+    if not process_rules_active():
+        return
+    target = resolve_app(app) or app
+    if target.lower().endswith(".lnk"):
+        try:
+            target = _shortcut_target(target)
+        except Exception:
+            target = ""
+    check_process_allowed(Path(target).name if target else "")
+
+
+def launch_app(app: str, args: str | None = None) -> dict[str, Any]:
+    """Launch an application by exact path, executable name, or fuzzy installed-app name."""
+    check_launch_allowed(app)
+    target_path = resolve_app(app)
     if not target_path:
         raise FileNotFoundError(f"Could not find installed application matching {app!r}")
 
@@ -186,8 +219,30 @@ def launch_app(app: str, args: str | None = None) -> dict[str, Any]:
 
     cmd: list[str] = [target_path]
     if args:
-        import shlex
-
         cmd.extend(shlex.split(args, posix=False))
     proc = subprocess.Popen(cmd, shell=False)
     return {"launched": True, "app": app, "path": target_path, "pid": proc.pid, "method": "Popen"}
+
+
+def validate_url(url: str) -> str:
+    clean = url.strip()
+    if not clean.lower().startswith(("http://", "https://")):
+        raise ValueError("url must start with http:// or https://")
+    if any(ch.isspace() or ord(ch) < 32 or ch == '"' for ch in clean):
+        raise ValueError("url must not contain spaces, quotes or control characters (percent-encode them)")
+    return clean
+
+
+def open_url(url: str, app: str = "chrome") -> dict[str, Any]:
+    """Open an http(s) URL without any shell, so `&`, `|` and `%` stay part of the URL."""
+    clean = validate_url(url)
+    browser: str | None = None
+    if app.lower().strip() == "chrome":
+        registered = _iter_app_paths().get("chrome.exe")
+        browser = registered["path"] if registered else shutil.which("chrome")
+    if browser:
+        check_process_allowed(Path(browser).name)
+        subprocess.Popen([browser, clean], shell=False)
+    else:
+        os.startfile(clean)
+    return {"opened": True, "url": clean, "app": app}
