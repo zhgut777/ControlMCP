@@ -174,8 +174,10 @@ def desktop_ocr(
     compact: bool = True,
     capture_occluded: bool = False,
     diff_from_previous: bool = False,
+    content_only: bool = False,
+    exclude_top_px: int = 0,
 ) -> dict[str, Any]:
-    """Run fast local Windows OCR on a window, monitor, or region. Supports compact '[idx] text @ x,y' and diffs."""
+    """Run fast local Windows OCR on a window, monitor, or region. Supports compact '[idx] text @ x,y', diffs, and content_only/exclude_top_px."""
     if hwnd is not None:
         _check_hwnd_process(hwnd)
     region: dict[str, int] | None = None
@@ -183,6 +185,13 @@ def desktop_ocr(
         if None in (left, top, width, height):
             raise ValueError("Provide all four of left, top, width, height when running OCR on a region")
         region = {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
+    region = screen.resolve_content_region(
+        region=region,
+        hwnd=hwnd,
+        monitor_id=monitor_id,
+        exclude_top_px=exclude_top_px,
+        content_only=content_only,
+    )
     return ocr.ocr_screen(
         monitor_id=monitor_id,
         region=region,
@@ -590,6 +599,8 @@ def desktop_scroll_until(
     offset_x: int = 0,
     offset_y: int = 0,
     capture_occluded: bool = False,
+    content_only: bool = False,
+    exclude_top_px: int = 0,
 ) -> dict[str, Any]:
     """Scroll repeatedly until `text` (OCR) or `template_path` (image) is found, optionally clicking it."""
     if not text and not template_path:
@@ -599,6 +610,13 @@ def desktop_scroll_until(
     if is_dry_run():
         overlay.check_abort()
         return {"dry_run": True, "text": text, "template_path": template_path, "max_scrolls": max_scrolls}
+    region = screen.resolve_content_region(
+        region=None,
+        hwnd=hwnd,
+        monitor_id=monitor_id,
+        exclude_top_px=exclude_top_px,
+        content_only=content_only,
+    )
     with overlay.overlay_operation(f"Прокрутка до: {text or template_path}", hwnd=hwnd):
         if template_path:
             res = screen.scroll_until_image(
@@ -611,6 +629,7 @@ def desktop_scroll_until(
                 horizontal=horizontal,
                 hwnd=hwnd,
                 monitor_id=monitor_id,
+                region=region,
                 capture_occluded=capture_occluded,
                 click=False,
                 offset_x=offset_x,
@@ -627,6 +646,7 @@ def desktop_scroll_until(
                 horizontal=horizontal,
                 hwnd=hwnd,
                 monitor_id=monitor_id,
+                region=region,
                 capture_occluded=capture_occluded,
                 click=False,
                 offset_x=offset_x,
@@ -1276,6 +1296,8 @@ def desktop_wait_stable(
     poll_ms: int = 100,
     require_change: bool = True,
     noise_threshold: float = 0.004,
+    content_only: bool = False,
+    exclude_top_px: int = 0,
 ) -> dict[str, Any]:
     """Wait until the screen or target window changes and settles below `noise_threshold`."""
     if hwnd is not None:
@@ -1285,6 +1307,13 @@ def desktop_wait_stable(
         if None in (left, top, width, height):
             raise ValueError("Provide all four of left, top, width, height when specifying a region")
         region = {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
+    region = screen.resolve_content_region(
+        region=region,
+        hwnd=hwnd,
+        monitor_id=monitor_id,
+        exclude_top_px=exclude_top_px,
+        content_only=content_only,
+    )
     return screen.wait_until_stable(
         monitor_id=monitor_id,
         region=region,
@@ -1314,27 +1343,44 @@ def desktop_open_url(url: str, app: str = "chrome") -> dict[str, Any]:
     return {"opened": True, "url": clean, "app": app}
 
 
-def _extract_step_region(step: dict[str, Any]) -> dict[str, int] | None:
-    """Extract a screen region from either nested `region` or flat `left`/`top`/`width`/`height` step keys."""
+def _extract_step_region(
+    step: dict[str, Any],
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+) -> dict[str, int] | None:
+    """Extract a screen region from nested `region` or flat `left`/`top`/`width`/`height`, applying `content_only` / `exclude_top_px`."""
+    base_reg: dict[str, int] | None = None
     reg = step.get("region")
     if isinstance(reg, dict):
-        return {
+        base_reg = {
             "left": int(reg["left"]),
             "top": int(reg["top"]),
             "width": int(reg["width"]),
             "height": int(reg["height"]),
         }
-    coords = (step.get("left"), step.get("top"), step.get("width"), step.get("height"))
-    if any(v is not None for v in coords):
-        if None in coords:
-            raise ValueError("Provide all four of left, top, width, height when specifying a flat region")
-        return {
-            "left": int(coords[0]),
-            "top": int(coords[1]),
-            "width": int(coords[2]),
-            "height": int(coords[3]),
-        }
-    return None
+    else:
+        coords = (step.get("left"), step.get("top"), step.get("width"), step.get("height"))
+        if any(v is not None for v in coords):
+            if None in coords:
+                raise ValueError("Provide all four of left, top, width, height when specifying a flat region")
+            base_reg = {
+                "left": int(coords[0]),
+                "top": int(coords[1]),
+                "width": int(coords[2]),
+                "height": int(coords[3]),
+            }
+
+    content_only = bool(step.get("content_only", False))
+    exclude_top_px = int(step.get("exclude_top_px", 0) or 0)
+    if content_only or exclude_top_px > 0:
+        return screen.resolve_content_region(
+            region=base_reg,
+            hwnd=hwnd,
+            monitor_id=int(step.get("monitor_id", monitor_id)),
+            exclude_top_px=exclude_top_px,
+            content_only=content_only,
+        )
+    return base_reg
 
 
 def _evaluate_step_condition(step: dict[str, Any], monitor_id: int) -> tuple[bool, str | None]:
@@ -1349,7 +1395,7 @@ def _evaluate_step_condition(step: dict[str, Any], monitor_id: int) -> tuple[boo
             return False, f"if_window_missing({sub!r})=False"
 
     hwnd_opt = int(step["hwnd"]) if step.get("hwnd") is not None else None
-    step_region = _extract_step_region(step)
+    step_region = _extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id)
     if "if_text_exists" in step:
         txt = str(step["if_text_exists"])
         try:
@@ -1543,7 +1589,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             text=target_text,
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=_extract_step_region(step),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             language=step.get("language"),
             match_case=bool(step.get("match_case", False)),
             index=int(step.get("index", 0)),
@@ -1576,7 +1622,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             template_path=tpl,
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=_extract_step_region(step),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             threshold=float(step.get("threshold", 0.88)),
             max_results=1,
             grayscale=bool(step.get("grayscale", True)),
@@ -1794,7 +1840,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             return {"dry_run": True, "stable": True, "hwnd": hwnd_opt}
         return screen.wait_until_stable(
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=_extract_step_region(step),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             hwnd=hwnd_opt,
             timeout_ms=int(step.get("timeout_ms", 5000)),
             stable_ms=int(step.get("stable_ms", 350)),
@@ -1835,7 +1881,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             text=target_text,
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=_extract_step_region(step),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             timeout_ms=int(step.get("timeout_ms", 8000)),
             poll_ms=int(step.get("poll_ms", 250)),
             match_case=bool(step.get("match_case", False)),
@@ -1853,7 +1899,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             template_path=tpl,
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=_extract_step_region(step),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             threshold=float(step.get("threshold", 0.88)),
             timeout_ms=int(step.get("timeout_ms", 8000)),
             poll_ms=int(step.get("poll_ms", 200)),
@@ -1905,10 +1951,10 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
         if hwnd_opt is not None:
             _check_hwnd_process(hwnd_opt)
         if dry:
-            return {"dry_run": True, "hwnd": hwnd_opt, "region": _extract_step_region(step)}
+            return {"dry_run": True, "hwnd": hwnd_opt}
         return ocr.ocr_screen(
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=_extract_step_region(step),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             hwnd=hwnd_opt,
             language=step.get("language"),
             include_words=bool(step.get("include_words", False)),
@@ -1944,7 +1990,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             return {"dry_run": True, "ready": True, "hwnd": hwnd_opt}
         return screen.wait_content_ready(
             monitor_id=int(step.get("monitor_id", monitor_id)),
-            region=_extract_step_region(step),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             hwnd=hwnd_opt,
             timeout_ms=int(step.get("timeout_ms", 8000)),
             stable_ms=int(step.get("stable_ms", 350)),
@@ -1970,6 +2016,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             horizontal=bool(step.get("horizontal", False)),
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             language=step.get("language"),
             match_case=bool(step.get("match_case", False)),
             capture_occluded=bool(step.get("capture_occluded", False)),
@@ -1998,6 +2045,7 @@ def _execute_batch_step(act: str, step: dict[str, Any], monitor_id: int, dry: bo
             horizontal=bool(step.get("horizontal", False)),
             hwnd=hwnd_opt,
             monitor_id=int(step.get("monitor_id", monitor_id)),
+            region=_extract_step_region(step, hwnd=hwnd_opt, monitor_id=monitor_id),
             threshold=float(step.get("threshold", 0.88)),
             grayscale=bool(step.get("grayscale", True)),
             capture_occluded=bool(step.get("capture_occluded", False)),

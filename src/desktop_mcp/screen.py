@@ -20,10 +20,23 @@ from .winapi import (
     ensure_dpi_aware,
     get_cursor_pos,
     get_cursor_status,
+    get_process_name,
     get_virtual_screen_bounds,
+    get_window_pid,
     get_window_rect,
     user32,
 )
+
+BROWSER_PROCESSES = {
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "yandex.exe",
+    "browser.exe",
+}
 from ctypes import wintypes
 import ctypes
 
@@ -390,6 +403,64 @@ def get_window_capture_region(hwnd: int) -> dict[str, int]:
         "top": c_top,
         "width": c_right - c_left,
         "height": c_bottom - c_top,
+    }
+
+
+def resolve_content_region(
+    region: dict[str, int] | None = None,
+    hwnd: int | None = None,
+    monitor_id: int = 1,
+    exclude_top_px: int = 0,
+    content_only: bool = False,
+) -> dict[str, int] | None:
+    """Optionally trim top window chrome / browser tabs+URL bar from a region, window, or monitor."""
+    trim = max(0, int(exclude_top_px or 0))
+    if not content_only and trim <= 0:
+        return region
+
+    if region is not None:
+        base = {
+            "left": int(region["left"]),
+            "top": int(region["top"]),
+            "width": int(region["width"]),
+            "height": int(region["height"]),
+        }
+    elif hwnd is not None:
+        base = get_window_capture_region(hwnd)
+    else:
+        sct = _get_mss()
+        if monitor_id < 0 or monitor_id >= len(sct.monitors):
+            raise ValueError(
+                f"Invalid monitor_id={monitor_id}; available: 0..{len(sct.monitors) - 1}"
+            )
+        mon = sct.monitors[monitor_id]
+        base = {
+            "left": int(mon["left"]),
+            "top": int(mon["top"]),
+            "width": int(mon["width"]),
+            "height": int(mon["height"]),
+        }
+
+    if trim <= 0 and content_only:
+        dpi_scale = _get_monitor_dpi_scale(base["left"] + 1, base["top"] + 1) or 1.0
+        proc = ""
+        if hwnd is not None:
+            try:
+                proc = get_process_name(get_window_pid(hwnd)).lower()
+            except Exception:
+                proc = ""
+        base_chrome_px = 105 if proc in BROWSER_PROCESSES else 44
+        trim = round(base_chrome_px * dpi_scale)
+
+    max_trim = max(0, base["height"] - 40)
+    applied = min(trim, max_trim)
+    if applied <= 0:
+        return base
+    return {
+        "left": base["left"],
+        "top": base["top"] + applied,
+        "width": base["width"],
+        "height": base["height"] - applied,
     }
 
 

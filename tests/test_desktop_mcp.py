@@ -1249,3 +1249,43 @@ def test_log_audit_fixes_dialogs_batch_aliases_regions_errors_and_cache(
     monkeypatch.setattr(uia, "_get_root_control", lambda _h: _Root())
     found_elems = uia.find_ui_elements(hwnd=1, control_type="Button", name="Save")
     assert len(found_elems) == 1 and found_elems[0]["name"] == "Save"
+
+    # 8. content_only & exclude_top_px trim browser chrome (DPI-scaled) and custom top offsets
+    monkeypatch.setattr(
+        screen,
+        "get_window_capture_region",
+        lambda _h: {"left": 936, "top": 0, "width": 2184, "height": 1996},
+    )
+    monkeypatch.setattr(screen, "_get_monitor_dpi_scale", lambda _x, _y: 2.0)
+    monkeypatch.setattr(screen, "get_window_pid", lambda _h: 42)
+    monkeypatch.setattr(screen, "get_process_name", lambda _pid: "chrome.exe")
+    chrome_body = screen.resolve_content_region(hwnd=777, content_only=True)
+    assert chrome_body == {"left": 936, "top": 210, "width": 2184, "height": 1786}
+
+    monkeypatch.setattr(screen, "get_process_name", lambda _pid: "notepad.exe")
+    app_body = screen.resolve_content_region(hwnd=777, content_only=True)
+    assert app_body == {"left": 936, "top": 88, "width": 2184, "height": 1908}
+
+    custom_trim = screen.resolve_content_region(hwnd=777, exclude_top_px=150)
+    assert custom_trim == {"left": 936, "top": 150, "width": 2184, "height": 1846}
+
+    captured_ocr_regions.clear()
+
+    async def _run_content_only() -> None:
+        res = await server.mcp.call_tool(
+            "desktop_batch",
+            {
+                "actions": [
+                    {"action": "ocr", "hwnd": 777, "content_only": True},
+                    {"action": "ocr", "hwnd": 777, "exclude_top_px": 150},
+                ]
+            },
+        )
+        blocks = getattr(res, "content", res)
+        if isinstance(blocks, tuple):
+            blocks = blocks[0]
+        payload = json.loads(blocks[0].text)
+        assert payload["ok"] is True
+        assert captured_ocr_regions == [app_body, custom_trim]
+
+    asyncio.run(_run_content_only())
