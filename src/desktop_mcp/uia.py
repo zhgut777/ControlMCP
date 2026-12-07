@@ -1004,8 +1004,9 @@ def list_child_dialogs(
     hwnd: int | None = None,
     pid: int | None = None,
     title_contains: str | None = None,
+    class_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Find visible modal/owned dialogs belonging to a parent `hwnd` or `pid` (or any visible #32770/owned dialog if both are omitted)."""
+    """Find visible modal/owned dialogs belonging to a parent `hwnd` or `pid` (or visible #32770 dialogs if both are omitted)."""
     target_pid = int(pid) if pid is not None else (get_window_pid(hwnd) if hwnd is not None else 0)
     unscoped = hwnd is None and pid is None
     needle = title_contains.lower().strip() if title_contains else None
@@ -1016,8 +1017,13 @@ def list_child_dialogs(
             continue
         owner = int(user32.GetWindow(wintypes.HWND(w_hwnd), GW_OWNER) or 0)
         cls = win.get("class_name")
+        if class_name is not None and cls != class_name:
+            continue
         if unscoped:
-            if cls != "#32770" and owner == 0:
+            proc = (win.get("process") or "").lower()
+            if proc in _IGNORED_AUTO_TARGET_PROCS or cls in _IGNORED_AUTO_TARGET_CLASSES:
+                continue
+            if class_name is None and cls != "#32770":
                 continue
         else:
             same_owner = hwnd is not None and owner == int(hwnd)
@@ -1039,17 +1045,22 @@ def wait_dialog(
     title_contains: str | None = None,
     timeout_ms: int = 5000,
     poll_ms: int = 100,
+    class_name: str | None = None,
 ) -> dict[str, Any]:
     """Poll until a child/owned dialog appears for `hwnd` or `pid` (pass timeout_ms=0 to list immediately)."""
     start = time.perf_counter()
     if timeout_ms <= 0:
-        found = list_child_dialogs(hwnd=hwnd, pid=pid, title_contains=title_contains)
+        found = list_child_dialogs(
+            hwnd=hwnd, pid=pid, title_contains=title_contains, class_name=class_name
+        )
         return {"found": bool(found), "dialogs": found, "elapsed_ms": 0}
 
     deadline = start + max(0.05, min(timeout_ms, 20000) / 1000.0)
     poll_s = max(0.04, min(poll_ms, 1000) / 1000.0)
     while True:
-        found = list_child_dialogs(hwnd=hwnd, pid=pid, title_contains=title_contains)
+        found = list_child_dialogs(
+            hwnd=hwnd, pid=pid, title_contains=title_contains, class_name=class_name
+        )
         if found:
             return {"found": True, "dialogs": found, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
         if time.perf_counter() >= deadline:
@@ -1075,10 +1086,9 @@ def handle_file_dialog(
     if hwnd is not None and get_window_class(hwnd) == "#32770":
         dlg_hwnd = int(hwnd)
     else:
-        dlg_res = wait_dialog(hwnd=hwnd, timeout_ms=timeout_ms, poll_ms=60)
+        dlg_res = wait_dialog(hwnd=hwnd, class_name="#32770", timeout_ms=timeout_ms, poll_ms=60)
         if dlg_res["found"]:
-            file_dlg = next((d for d in dlg_res["dialogs"] if d.get("class_name") == "#32770"), None)
-            dlg_hwnd = int((file_dlg or dlg_res["dialogs"][0])["hwnd"])
+            dlg_hwnd = int(dlg_res["dialogs"][0]["hwnd"])
         else:
             for win in list_windows(only_visible=True):
                 if win.get("class_name") == "#32770":

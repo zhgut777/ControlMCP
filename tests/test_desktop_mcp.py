@@ -1086,14 +1086,14 @@ def test_log_audit_fixes_dialogs_batch_aliases_regions_errors_and_cache(
     multi = input_ctrl.mouse_click(x=500, y=500, clicks=10, interval_ms=0)
     assert multi["clicks"] == 10 and len(sent) == 10
 
-    # 2. Unscoped list_child_dialogs / wait_dialog finds #32770 immediately without 5s timeout
+    # 2. Unscoped list_child_dialogs / wait_dialog ignores owned background widgets and finds #32770 immediately
     monkeypatch.setattr(
         uia,
         "list_windows",
         lambda **_kw: [
-            {"hwnd": 100, "pid": 1, "title": "Main", "class_name": "MainCls"},
-            {"hwnd": 200, "pid": 2, "title": "Popup", "class_name": "OtherCls"},
-            {"hwnd": 300, "pid": 1, "title": "Open File", "class_name": "#32770"},
+            {"hwnd": 100, "pid": 1, "title": "Main", "process": "app.exe", "class_name": "MainCls"},
+            {"hwnd": 200, "pid": 2, "title": "IP-виджет", "process": "IP-widget.exe", "class_name": "IPWidget2PlateWindow"},
+            {"hwnd": 300, "pid": 1, "title": "Open File", "process": "app.exe", "class_name": "#32770"},
         ],
     )
     monkeypatch.setattr(uia.user32, "GetWindow", lambda h, _c: 100 if getattr(h, "value", h) in (200, 300) else 0)
@@ -1101,7 +1101,7 @@ def test_log_audit_fixes_dialogs_batch_aliases_regions_errors_and_cache(
     dlg = uia.wait_dialog(hwnd=None, timeout_ms=5000, poll_ms=50)
     assert (time.perf_counter() - t0) < 0.5
     assert dlg["found"] is True
-    assert dlg["dialogs"][0]["hwnd"] == 300  # #32770 prioritized first
+    assert [d["hwnd"] for d in dlg["dialogs"]] == [300]
 
     # 3. desktop_batch flat region for OCR, drag/scroll aliases, 30s wait, and structured error JSON
     monkeypatch.setenv("DESKTOP_MCP_DRY_RUN", "0")
