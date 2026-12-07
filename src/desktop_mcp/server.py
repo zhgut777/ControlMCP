@@ -28,10 +28,13 @@ INSTRUCTIONS = """\
 Windows desktop screen reading and control.
 1. Open or focus an app or URL in one call: desktop_app(action='ensure', ...) or "ensure_window" in desktop_batch.
 2. Keep the chat visible: desktop_window(action='arrange'); protect it: desktop_control(action='policy', protect_chat=true).
-3. Read with desktop_ui (indexed UIA controls) or desktop_ocr before taking screenshots.
-4. Chain steps in desktop_batch ($last_hwnd, $last_x/$last_y, save_as, if_*, optional, retries). A wait or search
+3. Read with desktop_ui (indexed UIA controls) or desktop_ocr before taking screenshots. For final prices, totals, or
+   currency symbols (OCR can misread ₽ as 2/?/P/e), verify directly with desktop_screenshot or capture_after=true.
+4. On streaming/meta-search pages (flights, hotels, marketplaces), loader disappearance is NOT search completion: wait
+   with stable_ms=2500..4000 (content_only=false so tab-title prices and progress bars settle) before reading results.
+5. Chain steps in desktop_batch ($last_hwnd, $last_x/$last_y, save_as, if_*, optional, retries). A wait or search
    step that does not succeed stops the batch unless it is optional.
-5. Physical ESC stops automation. Only the user can resume it (Ctrl+Alt+R): stop and tell the user.
+6. Physical ESC stops automation. Only the user can resume it (Ctrl+Alt+R): stop and tell the user.
 """
 
 mcp = MCPServer(
@@ -194,7 +197,7 @@ def desktop_ocr(
     content_only: bool = False,
     exclude_top_px: int = 0,
 ) -> Any:
-    """Offline OCR as '[idx] text @ x,y' lines (Russian + English by default). Give anchor_text or x,y to read only around that spot. Click a line with desktop_mouse(ocr_index=..., ocr_snapshot_id=...)."""
+    """Offline OCR as '[idx] text @ x,y' lines (Russian + English by default). Give anchor_text or x,y to read only around that spot. Click a line with desktop_mouse(ocr_index=..., ocr_snapshot_id=...). Verify final prices/currency (₽ can OCR as 2/?/P/e) with desktop_screenshot."""
     params: dict[str, Any] = {
         "hwnd": hwnd,
         "monitor_id": monitor_id,
@@ -536,7 +539,7 @@ def desktop_wait(
     language: str | None = None,
     match_case: bool = False,
 ) -> Any:
-    """until: 'time' (ms), 'stable' (screen changed and settled), 'content' (non-blank, optional any_text), 'text', 'text_gone', 'window', 'window_closed' (title_contains), 'image' (template_path), 'pixel' (x,y,rgb; timeout_ms=0 reads it), 'cursor_idle', 'dialog'."""
+    """until: 'time' (ms), 'stable' (screen changed and settled; use stable_ms=2500..4000 and content_only=False on streaming meta-search pages), 'content' (non-blank, optional any_text), 'text', 'text_gone', 'window', 'window_closed' (title_contains), 'image' (template_path), 'pixel' (x,y,rgb; timeout_ms=0 reads it), 'cursor_idle', 'dialog'."""
     names = {
         "time": "wait",
         "stable": "wait_stable",

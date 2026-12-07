@@ -265,14 +265,14 @@ def wait_until_stable(
     if hwnd is not None and region is None:
         region = get_window_capture_region(hwnd)
 
-    timeout_s = max(0.1, min(timeout_ms, 15000) / 1000.0)
-    stable_s = max(0.1, min(stable_ms, 5000) / 1000.0)
+    timeout_s = max(0.1, min(timeout_ms, 30000) / 1000.0)
+    stable_s = max(0.1, min(stable_ms, 15000) / 1000.0)
     poll_s = max(0.04, min(poll_ms, 1000) / 1000.0)
     thresh = max(0.0, min(float(noise_threshold), 1.0))
 
     def _thumb() -> Image.Image:
         img, _, _ = _grab_pil_image(monitor_id=monitor_id, region=region)
-        return img.resize((160, 90), Image.Resampling.NEAREST)
+        return img.resize((160, 90), Image.Resampling.BILINEAR)
 
     start = time.perf_counter()
     initial = _thumb()

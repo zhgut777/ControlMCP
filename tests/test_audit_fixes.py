@@ -368,3 +368,33 @@ def test_wait_for_image_skips_unchanged_frames(monkeypatch: pytest.MonkeyPatch, 
     res = screen.wait_for_image(str(tpl), timeout_ms=2000, poll_ms=50, threshold=0.9)
     assert res["found"] is True
     assert searches["n"] == 2  # once for blank, skipped 2 duplicates, once for target
+
+
+def test_wait_until_stable_supports_longer_streaming_settle(monkeypatch: pytest.MonkeyPatch) -> None:
+    from desktop_mcp import server
+
+    assert "capture_after=true" in server.INSTRUCTIONS
+    assert "stable_ms=2500..4000" in server.INSTRUCTIONS
+
+    # Verify wait_until_stable no longer prematurely caps stable_ms at 5000ms (now up to 15000ms).
+    tick = {"t": 0.0}
+    monkeypatch.setattr(screen.time, "perf_counter", lambda: tick["t"])
+
+    def _advance(seconds: float) -> None:
+        tick["t"] += seconds
+
+    monkeypatch.setattr(screen, "interruptible_sleep", _advance)
+    blank = Image.new("RGB", (320, 180), (0, 0, 0))
+    changed = Image.new("RGB", (320, 180), (50, 50, 50))
+    frames = [blank, changed]
+    idx = {"i": 0}
+
+    def _grab(**_kw):
+        i = min(idx["i"], len(frames) - 1)
+        idx["i"] += 1
+        return frames[i], 0, 0
+
+    monkeypatch.setattr(screen, "_grab_pil_image", _grab)
+    res = screen.wait_until_stable(timeout_ms=20000, stable_ms=6000, poll_ms=500, require_change=True)
+    assert res["stable"] is True
+    assert res["elapsed_ms"] >= 6000
